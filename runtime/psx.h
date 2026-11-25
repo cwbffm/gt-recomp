@@ -6,13 +6,16 @@
 
 #include "recomp.h"
 
+struct SDL_Renderer;
+struct SDL_Texture;
+
 extern CPU g_cpu;
 
 namespace psx {
 
 constexpr int64_t CPU_HZ = 33868800;
-// NTSC: 263 lines of 3413 GPU clocks (53.693175 MHz) -> ~2152.8 CPU cycles per line
-constexpr double CYCLES_PER_LINE_F = 3413.0 * 33868800.0 / 53693175.0;
+// NTSC: 263 lines of 3413 GPU clocks (53.693175 MHz).
+constexpr double CYCLES_PER_LINE_F = 3413.0 * CPU_HZ / 53693175.0;
 constexpr int LINES_PER_FRAME = 263;
 constexpr int VBLANK_START_LINE = 240;
 
@@ -87,9 +90,29 @@ uint16_t gpu_vram_native(int x, int y);
 void gpu_sync();  // finish queued rendering before reading VRAM
 void gpu_convert_display(uint32_t* dst, int pitch_px, int x, int y, int w, int h);
 int gpu_scale();
+extern bool perspective_textures, perspective_colors;
+extern bool linear_polygon_textures, linear_sprite_textures;
 void gpu_set_scale(int scale);  // 1, 2, 4 or 8 (rounded down to a power of two)
 void gpu_set_dither(bool on);
 bool gpu_dither();
+void gpu_set_true_color(bool on);  // 24-bit color without dithering
+bool gpu_true_color();
+void gpu_enable_hd_menu_images();
+// drawing on the graphics card (Direct3D 11 on the SDL renderer's device); mode 1 automatic
+// (a real graphics card only), 2 forced. False keeps the processor drawing, with the reason.
+// avoid_adapter: in automatic mode, a graphics card that crashed the game before (gpu-failed.txt)
+bool gpu_hw_start(SDL_Renderer* renderer, int mode, const std::string& avoid_adapter, std::string& why);
+std::string gpu_video_adapter(SDL_Renderer* renderer);  // the renderer's graphics card ("" if not Direct3D 11)
+bool gpu_hw_active();
+void gpu_hw_stats(uint64_t out[4]);  // draw calls, batches, texture copies, read-backs so far
+const char* gpu_hw_adapter();
+void gpu_hw_release();  // give the device context back to SDL before it draws
+void gpu_hw_device_reset(SDL_Renderer* renderer, bool to_processor = false);  // after SDL_RENDER_DEVICE_RESET
+bool gpu_hw_present(SDL_Texture* target);  // false: use gpu_convert_display
+void gpu_set_texture_filter(int mode);  // 1 bilinear, 2 JINC2 (used by the linear texture options)
+void gpu_set_smooth_sprites(bool on);  // smooth 2D graphics (letters, HUD) above 1x
+void gpu_set_texture_lod(bool on);     // averaged texture levels for distant 3D (less shimmer)
+void gpu_set_color_grade(int mode);  // 0 original, 1 vivid, 2 cinema
 
 // ---- enhancements (hooks.cpp) -------------------------------------------------------
 void set_aspect(double aspect);  // 4/3 = original; wider renders a wider field of view
@@ -136,6 +159,13 @@ void mdec_dma_out(uint32_t* dst, int words);
 // ---- BIOS (HLE) ----------------------------------------------------------------------
 void bios_init();
 void bios_boot(CPU* c);
+extern bool gt2_boot;       // the disc is Gran Turismo 2 (Arcade or Simulation): interpreter, no GT1 hooks
+std::string disc_boot_name();  // BOOT executable named in the disc's SYSTEM.CNF
+extern bool gt2_kmh, gt2_sixty;  // gt2_patches.cpp: km/h and 60 fps races on the GT2 discs
+void gt2_patches_start();
+void gt2_patches_vblank();
+void gt2_sixty_off();
+bool disc_is_recompiled();  // the disc's boot executable is the recompiled one (GT1)
 void bios_call(CPU* c, uint32_t vector);  // A0/B0/C0 with function number in t1
 void bios_exception(CPU* c);             // interrupt entry
 void bios_syscall(CPU* c, uint32_t code);
@@ -156,6 +186,10 @@ void cpu_raise_interrupt_if_pending(CPU* c);
 // ---- frontend (main.cpp) --------------------------------------------------------------
 void frontend_vblank();
 void frontend_audio(const int16_t* stereo, int frames);
+// Audio diagnostics: peaks since the previous call (then reset). voices = most voices playing at
+// once; cd = XA/CD-DA input; cd_on = CD audio enabled in SPUCNT; master = main volume registers.
+struct SpuLevels { int voice_peak, voices, cd_peak, cd_on, cd_volume, master_l, master_r, unmuted; };
+SpuLevels spu_take_levels();
 void frontend_poll_input();
 extern bool g_quit;
 extern std::string g_data_dir;

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -78,6 +79,7 @@ void state_point();                                 // called at every vblank: h
 void state_request_save(int slot);
 void state_request_load(int slot);
 bool state_available();
+void frontend_save_state_preview(const std::string& path);
 const char* state_message();                        // last status message for the window title
 
 }  // namespace psx

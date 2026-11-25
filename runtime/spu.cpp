@@ -1,4 +1,5 @@
 // SPU: 24 ADPCM voices, ADSR, noise, pitch modulation, reverb, CD input, capture + IRQ.
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -154,6 +155,27 @@ static inline int32_t fixed_vol(uint16_t r) {
 
 // ---- reverb ---------------------------------------------------------------------------------
 static inline int16_t sat16(int32_t v) { return (int16_t)std::clamp(v, -32768, 32767); }
+
+static SpuLevels g_levels{};
+
+SpuLevels spu_take_levels() {
+    SpuLevels taken = g_levels;
+    g_levels.voice_peak = g_levels.voices = g_levels.cd_peak = 0;
+    return taken;
+}
+
+// Output-only soft limiter for the final mix. Levels up to the knee pass unchanged; above it
+// the mix approaches full scale smoothly instead of being cut flat, which is heard as crackle
+// when music, engine and effects peak together. (The hardware clamps; this only reshapes the
+// samples that would have been clamped or were about to be.)
+static inline int32_t soft_limit(int32_t v) {
+    constexpr int32_t knee = 24576, room = 32767 - knee;
+    const int32_t magnitude = v < 0 ? -v : v;
+    if (magnitude <= knee) return v;
+    const int64_t excess = magnitude - knee;
+    const int32_t limited = knee + (int32_t)(excess * room / (excess + room));
+    return v < 0 ? -limited : limited;
+}
 static uint32_t rv_addr(uint32_t off) {
     uint32_t base = (uint32_t)reg(0x1A2) * 8;
     uint32_t a = reverb_addr + off;
@@ -290,12 +312,30 @@ static void sample_tick() {
         adsr_tick(vi);
     }
 
+    // diagnostics: sound effects (voices) before the CD input is mixed in
+    {
+        const int voice_level = std::max(std::abs(dry_l), std::abs(dry_r));
+        if (voice_level > g_levels.voice_peak) g_levels.voice_peak = voice_level;
+        int on = 0;
+        for (auto& v : voices) on += v.phase != OFF;
+        if (on > g_levels.voices) g_levels.voices = on;
+    }
+
     // CD audio input
     int32_t cd_l = 0, cd_r = 0;
     if (cd_rd != cd_wr) {
         cd_l = cd_buf[cd_rd];
         cd_r = cd_buf[cd_rd + 1];
         cd_rd = (cd_rd + 2) % cd_buf.size();
+    }
+    {
+        const int cd_level = std::max(std::abs(cd_l), std::abs(cd_r));
+        if (cd_level > g_levels.cd_peak) g_levels.cd_peak = cd_level;
+        g_levels.cd_on = cnt & 1;
+        g_levels.cd_volume = std::max(std::abs((int)(int16_t)reg(0x1B0)), std::abs((int)(int16_t)reg(0x1B2)));
+        g_levels.master_l = fixed_vol(reg(0x180));
+        g_levels.master_r = fixed_vol(reg(0x182));
+        g_levels.unmuted = (cnt & 0x4000) && (cnt & 0x8000);
     }
     // capture buffers (CD L/R, voice 1, voice 3)
     ram16_set(0x000 + capture_pos * 2, (int16_t)cd_l);
@@ -319,8 +359,8 @@ static void sample_tick() {
     if (reverb_odd) reverb_step(sat16(rev_l), sat16(rev_r));
 
     int32_t out_l = dry_l + reverb_out_l, out_r = dry_r + reverb_out_r;
-    out_l = (sat16(out_l) * fixed_vol(reg(0x180))) >> 15;
-    out_r = (sat16(out_r) * fixed_vol(reg(0x182))) >> 15;
+    out_l = (soft_limit(out_l) * fixed_vol(reg(0x180))) >> 15;
+    out_r = (soft_limit(out_r) * fixed_vol(reg(0x182))) >> 15;
     if (!(cnt & 0x4000) || !(cnt & 0x8000)) out_l = out_r = 0;  // muted / disabled
     out_buf.push_back(sat16(out_l));
     out_buf.push_back(sat16(out_r));

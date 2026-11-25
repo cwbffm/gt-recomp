@@ -10,3 +10,15 @@ run_out.txt
 __pycache__/
 gt.cfg
 states/
+
+# Local toolchains and generated packages
+/local/
+/launcher/windows/launcher-build/
+/packaging/*/output/
+*.chd
+*.bin
+*.cue
+*.iso
+*.gtss
+*.previous*
+retroachievements.account

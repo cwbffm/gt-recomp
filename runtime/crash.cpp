@@ -40,6 +40,15 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
         fprintf(stderr, "[CRASH] %s address %p\n", ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
                 (void*)ep->ExceptionRecord->ExceptionInformation[1]);
     crash_dump_state();
+    // remembered for the next start: "automatic" drawing then leaves the graphics card alone
+    if (psx::gpu_hw_active()) {
+        // the card and the scale: "automatic" then avoids only that card at that scale or above
+        if (FILE* f = fopen("gpu-failed.txt", "w")) {
+            fprintf(f, "adapter=%s\nscale=%d\ncode=%08lx\n", psx::gpu_hw_adapter(), psx::gpu_scale(),
+                    ep->ExceptionRecord->ExceptionCode);
+            fclose(f);
+        }
+    }
     return EXCEPTION_EXECUTE_HANDLER;
 }
 

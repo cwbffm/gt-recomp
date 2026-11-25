@@ -1,11 +1,16 @@
 // CD-ROM controller (command/response protocol, sector streaming, XA-ADPCM) and disc image.
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "state.h"
 #include "psx.h"
+#include <libchdr/chd.h>
 
 namespace psx {
 
@@ -13,7 +18,67 @@ namespace psx {
 static FILE* g_bin = nullptr;
 static int g_disc_sectors = 0;
 
+// MAME CHD images (single data track, as made by chdman createcd from the USA Rev 1 cue/bin):
+// sectors are decompressed one hunk at a time on demand, so no uncompressed BIN is needed.
+static chd_file* g_chd = nullptr;
+static std::vector<uint8_t> g_hunk;
+static int g_hunk_index = -1;
+static uint32_t g_frames_per_hunk = 0;
+static uint32_t g_frame_bytes = 0;
+
+static bool has_extension(const std::string& path, const char* ext) {
+    if (path.size() < 4) return false;
+    std::string tail = path.substr(path.size() - 4);
+    for (char& ch : tail) ch = (char)tolower((unsigned char)ch);
+    return tail == ext;
+}
+
+static bool chd_open_image(const std::string& path) {
+#ifdef _WIN32
+    g_bin = _wfopen(std::filesystem::u8path(path).c_str(), L"rb");
+#else
+    g_bin = fopen(path.c_str(), "rb");
+#endif
+    if (!g_bin) return false;
+    if (chd_open_file(g_bin, CHD_OPEN_READ, nullptr, &g_chd) != CHDERR_NONE) {
+        LOGE("disc: %s is not a readable CHD image", path.c_str());
+        fclose(g_bin);
+        g_bin = nullptr;
+        g_chd = nullptr;
+        return false;
+    }
+    const chd_header* header = chd_get_header(g_chd);
+    g_frame_bytes = header->unitbytes;
+    g_frames_per_hunk = g_frame_bytes ? header->hunkbytes / g_frame_bytes : 0;
+    // only a single data track with raw 2352-byte sectors is supported
+    char meta[256] = {};
+    char second[256] = {};
+    uint32_t length = 0;
+    int frames = 0;
+    char type[64] = {};
+    const bool first = chd_get_metadata(g_chd, CDROM_TRACK_METADATA2_TAG, 0, meta, sizeof meta - 1, &length,
+                                        nullptr, nullptr) == CHDERR_NONE;
+    const bool more = chd_get_metadata(g_chd, CDROM_TRACK_METADATA2_TAG, 1, second, sizeof second - 1, &length,
+                                       nullptr, nullptr) == CHDERR_NONE;
+    if (!first || more || g_frame_bytes < 2352 || g_frames_per_hunk == 0 ||
+        sscanf(meta, "TRACK:%*d TYPE:%63s SUBTYPE:%*s FRAMES:%d", type, &frames) != 2 ||
+        strcmp(type, "MODE2_RAW") != 0 || frames <= 0) {
+        LOGE("disc: %s must be a single MODE2_RAW track CHD (%s)", path.c_str(), meta);
+        chd_close(g_chd);
+        g_chd = nullptr;
+        fclose(g_bin);
+        g_bin = nullptr;
+        return false;
+    }
+    g_hunk.assign(header->hunkbytes, 0);
+    g_hunk_index = -1;
+    g_disc_sectors = frames;
+    LOGI("disc: %s (%d sectors, CHD)", path.c_str(), g_disc_sectors);
+    return true;
+}
+
 bool cd_open(const std::string& path) {
+    if (has_extension(path, ".chd")) return chd_open_image(path);
     std::string bin = path;
     if (path.size() > 4 && (path.substr(path.size() - 4) == ".cue" || path.substr(path.size() - 4) == ".CUE")) {
         FILE* f = fopen(path.c_str(), "r");
@@ -33,7 +98,11 @@ bool cd_open(const std::string& path) {
         fclose(f);
         if (bin.empty()) return false;
     }
+#ifdef _WIN32
+    g_bin = _wfopen(std::filesystem::u8path(bin).c_str(), L"rb");
+#else
     g_bin = fopen(bin.c_str(), "rb");
+#endif
     if (!g_bin) return false;
     fseek(g_bin, 0, SEEK_END);
     g_disc_sectors = (int)(ftell(g_bin) / 2352);
@@ -46,7 +115,25 @@ bool cd_read_sector_raw(int lba, uint8_t* out) {
         memset(out, 0, 2352);
         return false;
     }
-    fseek(g_bin, (long)lba * 2352, SEEK_SET);
+    if (g_chd) {
+        const int hunk = (int)(lba / g_frames_per_hunk);
+        if (hunk != g_hunk_index) {
+            if (chd_read(g_chd, (uint32_t)hunk, g_hunk.data()) != CHDERR_NONE) {
+                g_hunk_index = -1;
+                memset(out, 0, 2352);
+                return false;
+            }
+            g_hunk_index = hunk;
+        }
+        memcpy(out, g_hunk.data() + (size_t)(lba % g_frames_per_hunk) * g_frame_bytes, 2352);
+        return true;
+    }
+    // 64-bit offset: a long is 32 bits on Windows, too small for images past 2 GB
+#ifdef _WIN32
+    _fseeki64(g_bin, (long long)lba * 2352, SEEK_SET);
+#else
+    fseeko(g_bin, (off_t)lba * 2352, SEEK_SET);
+#endif
     return fread(out, 1, 2352, g_bin) == 2352;
 }
 
@@ -269,10 +356,20 @@ static void ev_read(int64_t t) {
     if (int_flag == 0 && !scheduled(EV_CDROM)) schedule(EV_CDROM, t + 100);
 }
 
+// After a seek, report the header of the sector at the new position. Gran Turismo loops its XA
+// race music by seeking back to the start of the song and checking GetlocL right away: the header
+// of the last sector read before the seek (the end of the song) made it treat the restart as
+// finished, pause and seek again, endlessly, so the music stopped after its first play-through.
+static void seek_header(int lba) {
+    uint8_t raw[2352];
+    if (cd_read_sector_raw(lba, raw)) memcpy(last_header, raw + 12, 8);
+}
+
 static void start_reading(bool xa_stream) {
     if (setloc_pending) {
         cur_lba = setloc_lba;
         setloc_pending = false;
+        seek_header(cur_lba);
     }
     reading = true;
     read_audio_only = false;
@@ -367,7 +464,7 @@ static void command(uint8_t c) {
     }
     case 0x15: case 0x16: {  // SeekL / SeekP
         stop_reading();
-        if (setloc_pending) { cur_lba = setloc_lba; setloc_pending = false; }
+        if (setloc_pending) { cur_lba = setloc_lba; setloc_pending = false; seek_header(cur_lba); }
         push(3, {(uint8_t)(cur_stat() | 0x40)}, ACK);
         push(2, {cur_stat()}, 150000);
         break;

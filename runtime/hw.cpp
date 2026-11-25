@@ -10,6 +10,11 @@
 void crash_dump_state();
 extern "C" FILE* g_trace_file;
 
+int gt60_enabled = 0;
+int g_clock_multiplier = 2;
+int arcade_timescale_enabled = 0;
+bool arcade_manufacturers_enabled = false;
+bool simulation_credits_enabled = false;
 uint8_t g_ram[0x200000];
 uint8_t g_scratch[0x400];
 
@@ -153,11 +158,70 @@ static void frame_debug_hooks() {
     }
 }
 
+static void apply_gt60_rev1() {
+    if (!gt60_enabled) return;
+    constexpr uint32_t smoke = 0x8002e548, mirror = 0x8002aa3c, mode = 0x800b6348;
+    const auto has_gtmain_instruction = [](uint32_t address) {
+        uint32_t word = MEM_LW(address);
+        return word == 0x28420002 || word == 0x28420001;
+    };
+    if (!has_gtmain_instruction(smoke) || !has_gtmain_instruction(mirror)) return;
+
+    // Silent / asasega, SCUS-94194 v1.1. Applied at the end of each field.
+    if (MEM_LH(mode) == 2) {
+        MEM_SH(mode, 1);
+        static bool logged = false;
+        if (!logged) {
+            LOGI("GT60 Rev 1: 60 FPS mode selected; smoke and rear mirror enabled");
+            logged = true;
+        }
+    }
+    if (MEM_LH(smoke) == 2) MEM_SH(smoke, 1);
+    if (MEM_LH(mirror) == 2) MEM_SH(mirror, 1);
+}
+
+static void apply_simulation_cheats_rev1() {
+    if (!simulation_credits_enabled) return;
+
+    // Published GameShark condition plus the Rev 1 GTMENU credit getter signature.
+    // The same RAM ranges hold unrelated data while other overlays are active.
+    if (MEM_LW(0x80011840) != 0x27bdffe8u ||
+        MEM_LW(0x80012524) != 0x3c02800au || MEM_LW(0x80012528) != 0x8c42b8f4u) return;
+
+    if (MEM_LW(0x8009b8f4) != 1000000000u) {
+        MEM_SW(0x8009b8f4, 1000000000u);
+        static bool logged = false;
+        if (!logged) {
+            LOGI("GameShark Rev 1: Simulation credits applied");
+            logged = true;
+        }
+    }
+}
+
 static void ev_vblank(int64_t t) {
     in_vblank = true;
     gpu_vblank(true);
     irq_raise(IRQ_VBLANK);
     frames++;
+    apply_gt60_rev1();
+    gt2_patches_vblank();
+    apply_simulation_cheats_rev1();
+    // GTOS USA v1.1, single race / time trial manufacturer list.
+    // Check the neighboring table pointer and surrounding bytes before writing its count.
+    if (arcade_manufacturers_enabled && MEM_LW(0x8004e200) == 0x8004dea8u
+        && MEM_LW(0x8004e204) == 0x7f060006u) {
+        MEM_SB(0x8004e204, 10);
+        static bool logged = false;
+        if (!logged) {
+            LOGI("GameShark Rev 1: all Arcade manufacturers enabled");
+            logged = true;
+        }
+    }
+    // Silent's NTSC-U 1.1 code, guarded by the original GTMAIN instruction.
+    if (arcade_timescale_enabled && MEM_LW(0x80051c6c) == 0x2404007d) {
+        MEM_SH(0x80051c6c, 100);
+        LOGI("Arcade Rev 1: simulation timescale applied (125 -> 100)");
+    }
     frame_debug_hooks();
     spu_run_until(t);
     // save/load requests are handled here and only here: a fixed point where the native
@@ -612,3 +676,18 @@ void mem_write32_slow(uint32_t a, uint32_t v) {
 }
 
 }  // extern "C"
+
+// Back to 30 fps (the frame-rate check in frontend_vblank, when this computer cannot draw 60):
+// the patched immediates go back to the game's own values before the CPU clock returns to normal.
+void gt60_off() {
+    if (!gt60_enabled) return;
+    psx::gt2_sixty_off();
+    constexpr uint32_t smoke = 0x8002e548, mirror = 0x8002aa3c, mode = 0x800b6348;
+    const uint32_t word = MEM_LW(smoke);
+    if (word == 0x28420001 || word == 0x28420002) {
+        if (MEM_LH(smoke) == 1) MEM_SH(smoke, 2);
+        if (MEM_LH(mirror) == 1) MEM_SH(mirror, 2);
+        if (MEM_LH(mode) == 1) MEM_SH(mode, 2);
+    }
+    gt60_enabled = 0;
+}

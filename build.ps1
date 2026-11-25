@@ -1,40 +1,36 @@
-# One-step build: extract code from the disc, recompile it to C, and build the runtime.
-#   .\build.ps1 -Disc "D:\path\Gran Turismo (USA).cue" [-Config Release|Debug]
-param(
-    [string]$Disc,
-    [ValidateSet("Release", "Debug")][string]$Config = "Release"
-)
-$ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
+param([string]$Disc, [ValidateSet("Release","Debug")][string]$Config="Release", [string]$BuildDir, [switch]$Achievements, [ValidateSet("x64","x86")][string]$Architecture="x64")
+$ErrorActionPreference="Stop"
+Push-Location $PSScriptRoot
+try {
+    $tools = Join-Path $PSScriptRoot "local/toolchain"
+    $llvm = Get-ChildItem -LiteralPath $tools -Directory -Filter "llvm-mingw-*" | Sort-Object Name -Descending | Select-Object -First 1
+    $cmake = Join-Path $tools "tool-python\cmake\data\bin\cmake.exe"
+    $ninja = Join-Path $tools "tool-python\bin\ninja.exe"
+    $sdl = Join-Path $tools SDL
+    if (!$llvm) { throw "LLVM-MinGW ausente." }
+    if (!$BuildDir) { $BuildDir = "build/$($Config.ToLower())"; if ($Achievements) { $BuildDir += "-achievements" } }
+    if ($Architecture -eq "x86") { $BuildDir += "-x86" }
+    $triple = if ($Architecture -eq "x86") { "i686-w64-mingw32" } else { "x86_64-w64-mingw32" }
+    if (![IO.Path]::IsPathRooted($BuildDir)) { $BuildDir = Join-Path (Get-Location) $BuildDir }
+    $BuildDir = [IO.Path]::GetFullPath($BuildDir)
+    $gen = Join-Path $BuildDir gen
+    if ($Disc) {
+        python tools/extract.py $Disc data
+        if ($LASTEXITCODE) { throw "Falha na extracao." }
+        Set-Content -LiteralPath gt_disc.txt -Value (Resolve-Path -LiteralPath $Disc).Path -NoNewline
+    }
+    python gen/recomp.py --data data --out $gen --gt2 data/gt2
+    if ($LASTEXITCODE) { throw "Falha na recompilacao." }
+    $bin = (Join-Path $llvm.FullName bin).Replace('\','/')
+    & $cmake -S . -B $BuildDir -G Ninja "-DCMAKE_BUILD_TYPE=$Config" "-DGEN_DIR=$gen" "-DGT_ACHIEVEMENTS:BOOL=$($Achievements.IsPresent)" "-DSDL_SOURCE_DIR=$sdl" "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_C_COMPILER=$bin/${triple}-clang.exe" "-DCMAKE_CXX_COMPILER=$bin/${triple}-clang++.exe" "-DCMAKE_RC_COMPILER=$bin/${triple}-windres.exe"
+    if ($LASTEXITCODE) { throw "Falha ao configurar." }
+    & $cmake --build $BuildDir --parallel 8
+    if ($LASTEXITCODE) { throw "Falha ao compilar." }
+    $runtimeName = if ($Achievements) { "gt-achievements" } else { "gt-unified" }
+    if ($Architecture -eq "x86") { $runtimeName += "-x86" }
+    $launcherBuild = Join-Path $PSScriptRoot "launcher/windows/launcher-build"
+    New-Item -ItemType Directory -Force $launcherBuild | Out-Null
+    Copy-Item -LiteralPath (Join-Path $BuildDir gt.exe) -Destination (Join-Path $launcherBuild "$runtimeName.exe") -Force
+    Write-Host "Motor gerado em $BuildDir\gt.exe"
+} finally { Pop-Location }
 
-$pkgs = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages"
-$llvm = Get-ChildItem $pkgs -Directory -Filter "MartinStorsjo.LLVM-MinGW*" |
-    ForEach-Object { Get-ChildItem $_.FullName -Directory } | Select-Object -First 1
-$ninja = Get-ChildItem $pkgs -Directory -Filter "Ninja-build.Ninja*" | Select-Object -First 1
-if ($llvm) { $env:PATH = "$($llvm.FullName)\bin;$env:PATH" }
-if ($ninja) { $env:PATH = "$($ninja.FullName);$env:PATH" }
-$env:PATH = "C:\Program Files\CMake\bin;$env:PATH"
-# prefer a real Python over the Windows Store "python" alias
-foreach ($d in "$env:LOCALAPPDATA\Python\bin", "$env:LOCALAPPDATA\Programs\Python\Python314") {
-    if (Test-Path "$d\python.exe") { $env:PATH = "$d;$env:PATH"; break }
-}
-
-if ($Disc) {
-    python tools/extract.py $Disc data
-    if ($LASTEXITCODE) { throw "extract failed" }
-    Set-Content -Path gt_disc.txt -Value $Disc -NoNewline
-}
-if (-not (Test-Path data/exe/exes.json)) { throw "run with -Disc first" }
-
-python gen/recomp.py --data data --out build/gen
-if ($LASTEXITCODE) { throw "recompiler failed" }
-
-$bdir = "build/$($Config.ToLower())"
-cmake -S . -B $bdir -G Ninja "-DCMAKE_BUILD_TYPE=$Config" `
-    "-DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang" "-DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-clang++" `
-    "-DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres"
-if ($LASTEXITCODE) { throw "cmake configure failed" }
-cmake --build $bdir -j $env:NUMBER_OF_PROCESSORS
-if ($LASTEXITCODE) { throw "build failed" }
-Copy-Item "$bdir/gt.exe" . -Force
-Write-Host "Built gt.exe"

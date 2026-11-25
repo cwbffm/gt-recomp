@@ -1,6 +1,7 @@
 // Function dispatch, interpreter fallback, COP0 and interrupts.
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <unordered_map>
 #include <vector>
 
@@ -52,6 +53,25 @@ void cpu_register_overlay_image(int index, const uint8_t* data, size_t size) {
     g_ovr_images[index].assign(data, data + size);
 }
 
+static bool same_overlay_code(const uint8_t* ram, const uint8_t* expected, uint32_t address, uint32_t size, int index) {
+    if (memcmp(ram, expected, size) == 0) return true;
+    if ((!gt60_enabled && !arcade_timescale_enabled) || index != 4) return false;
+    // Only allow the specific GTMAIN Rev 1 immediates changed by active patches.
+    uint32_t checked = 0;
+    for (uint32_t target : {0x8002aa3cu, 0x8002e548u, 0x80051c6cu}) {
+        if (target < address || target - address >= size) continue;
+        uint32_t at = target - address;
+        if (memcmp(ram + checked, expected + checked, at - checked) != 0) return false;
+        const bool timescale = target == 0x80051c6cu;
+        const bool allowed = timescale
+            ? arcade_timescale_enabled && ram[at] == 100 && expected[at] == 125
+            : gt60_enabled && ram[at] == 1 && expected[at] == 2;
+        if (ram[at] != expected[at] && !allowed) return false;
+        checked = at + 1;
+    }
+    return memcmp(ram + checked, expected + checked, size - checked) == 0;
+}
+
 static bool overlay_resident(Candidate& cand) {
     const FuncEntry* e = cand.e;
     auto it = g_ovr_images.find(e->ovr);
@@ -66,9 +86,9 @@ static bool overlay_resident(Candidate& cand) {
     uint32_t len = hi - lo;
     const uint8_t* ram = g_ram + (lo & 0x1FFFFF);
     // cheap check every time (first 16 bytes), full check when DMA changed RAM
-    if (memcmp(ram, img + off, std::min<uint32_t>(len, 16)) != 0) return false;
+    if (!same_overlay_code(ram, img + off, lo, std::min<uint32_t>(len, 16), e->ovr)) return false;
     if (cand.verified_gen == g_dma_generation) return true;
-    if (memcmp(ram, img + off, len) != 0) return false;
+    if (!same_overlay_code(ram, img + off, lo, len, e->ovr)) return false;
     cand.verified_gen = g_dma_generation;
     return true;
 }
@@ -103,7 +123,25 @@ bool cpu_lookup(uint32_t addr, RecompFunc* out) {
     if (ov != g_overrides.end()) { *out = ov->second; return true; }
     auto it = g_lookup.find(addr);
     if (it == g_lookup.end()) return false;
+    // GT2_INTERP_RANGE=lo-hi (tests): GT2 functions starting there stay on the interpreter
+    static std::vector<std::pair<uint32_t, uint32_t>> skips;
+    static bool skip_read = false;
+    if (!skip_read) {
+        skip_read = true;
+        if (const char* list = getenv("GT2_INTERP_RANGE"))
+            for (const char* p = list; *p;) {
+                char* end;
+                uint32_t lo = (uint32_t)strtoul(p, &end, 16), hi = lo + 4;
+                if (*end == '-') hi = (uint32_t)strtoul(end + 1, &end, 16);
+                skips.push_back({lo, hi});
+                p = *end == ',' ? end + 1 : end;
+                if (end == p && *p) break;
+            }
+    }
+    bool skipped = false;
+    for (const auto& s : skips) skipped |= addr >= s.first && addr < s.second;
     for (auto& cand : it->second) {
+        if (cand.e->ovr >= 10 && skipped) continue;
         if (cand.e->ovr == 0 || overlay_resident(cand)) {
             *out = cand.e->fn;
             return true;
@@ -166,7 +204,7 @@ void interp_run(CPU* c, uint32_t pc, uint32_t stop) {
     auto exec_delay = [&](uint32_t at) {
         uint32_t dw = MEM_LW(at + 4);
         c->pc = at + 4;
-        c->cycles += insn_cycles(dw);
+        rt_add_cpu_cycles(c, insn_cycles(dw));
         interp_exec_simple(c, dw, at + 4);
     };
     // transfer control to t as a call (link) or jump; returns next pc to interpret
@@ -196,7 +234,7 @@ void interp_run(CPU* c, uint32_t pc, uint32_t stop) {
         uint32_t w = MEM_LW(pc);
         uint32_t op = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31, rd = (w >> 11) & 31;
         uint32_t simm = (uint32_t)(int32_t)(int16_t)(w & 0xFFFF);
-        c->cycles += insn_cycles(w);
+        rt_add_cpu_cycles(c, insn_cycles(w));
         c->pc = pc;
         if (op == 0 && ((w & 63) == 0x08 || (w & 63) == 0x09)) {  // jr / jalr
             uint32_t t = r[rs];

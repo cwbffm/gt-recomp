@@ -1,5 +1,7 @@
 # Gran Turismo Static Recomp
 
+Estrutura do repositório, launcher Windows e compilação local em [docs/estrutura.md](docs/estrutura.md).
+
 A static recompilation of **Gran Turismo** (PlayStation, USA, SCUS-94194, v1.1) for Windows.
 The game's original MIPS R3000A machine code is translated to C at build time and linked with
 a runtime that emulates the PS1 hardware underneath it, so the game runs as a native program
@@ -78,8 +80,7 @@ building both, for anyone writing a recompiler.
 
 ## Building
 
-Requires Python 3, CMake, Ninja and llvm-mingw (`winget install Kitware.CMake
-Ninja-build.Ninja MartinStorsjo.LLVM-MinGW.UCRT`). SDL2 is downloaded by CMake.
+Requires Python 3. The Windows build script uses the adjacent tool-python, llvm-mingw and SDL directories.
 
 ```
 .\build.ps1 -Disc "D:\path\Gran Turismo (USA).cue"
@@ -87,7 +88,7 @@ Ninja-build.Ninja MartinStorsjo.LLVM-MinGW.UCRT`). SDL2 is downloaded by CMake.
 ```
 
 Run `build.ps1` from PowerShell 7 (`pwsh`). The disc path is remembered in `gt_disc.txt`; the
-log is written to `gt.log`. Only the USA release (SCUS-94194) has been tried. At startup each
+log is written to `gt.log`. This project targets Gran Turismo USA Rev 1 (SCUS-94194). At startup each
 executable on the disc is checked against the one that was recompiled, so a build only runs
 with the disc it was built from.
 

@@ -27,9 +27,10 @@ EXES = {1: "SCUS_941.94", 2: "GTOS.EXE", 3: "GTMENU.EXE", 4: "GTMAIN.EXE", 5: "G
 
 # Enhancement hooks: rt_hook(c, addr) runs before these instructions when g_hooks_on is set
 # (runtime/hooks.cpp). Keyed by (module index, address).
-HOOKS = set()
+HOOKS = {(4, 0x8006C6A8), (4, 0x8006C9F0)}
 # Code with non-standard control flow that must run on the interpreter: (module, lo, hi)
-INTERP_ONLY = []
+# Keep the GT2 boot routines that diverge under recompilation on the shared interpreter.
+INTERP_ONLY = [(11, 0x80070000, 0x80090000), (21, 0x80070000, 0x80090000)]
 # Functions replaced by runtime implementations
 OVERRIDES = {}
 
@@ -43,7 +44,8 @@ def interp_only_target(mod, a):
 
 
 class Module:
-    def __init__(self, name, base, data, lo, hi, ovr=None):
+    def __init__(self, name, base, data, lo, hi, ovr=None, group=None):
+        self.group = group  # GT2: modules of the same disc (main executable + GT2.OVL overlays)
         self.name = name
         self.base = base
         self.data = data
@@ -340,14 +342,48 @@ def scan_pointers(src, mods):
                 mod.seeds[w] = 1
 
 
+def gt2_modules(args):
+    """Gran Turismo 2 (NTSC-U): per disc, the main executable (resident from 0x8005D000) and the six
+    overlays of GT2.OVL (gzip, all loaded at 0x80010000). Module indices: Arcade 11 (main) and 12-17,
+    Simulation 21 and 22-27; GT1 keeps 1-5."""
+    if not args.gt2:
+        return
+    import gzip
+    meta = json.load(open(os.path.join(args.gt2, "gt2.json")))
+    for disc, first in (("arcade", 11), ("simulation", 21)):
+        m = meta[disc]
+        folder = os.path.join(args.gt2, disc)
+        img = open(os.path.join(folder, "main.img"), "rb").read()
+        main = Module(m["exe"], m["base"], img, 0x8005D000, m["base"] + len(img), ovr=first, group=disc)
+        main.packed = open(os.path.join(folder, "main.bin"), "rb").read()
+        main.seeds[m["entry"]] = 2
+        MODULES.append(main)
+        packed = open(os.path.join(folder, "GT2.OVL"), "rb").read()
+        for k in range(m["overlays"]):
+            data = open(os.path.join(folder, f"ovl{k}.img"), "rb").read()
+            ovl = Module(f"GT2.OVL:{k}", m["overlay_base"], data, m["overlay_base"], m["overlay_base"] + len(data),
+                         ovr=first + 1 + k, group=disc)
+            ovl.packed = packed
+            ovl.seeds[m["overlay_base"]] = 2  # each overlay starts with a function
+            MODULES.append(ovl)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="data")
     ap.add_argument("--out", default="build/gen")
     ap.add_argument("--chunk", type=int, default=400)
+    ap.add_argument("--gt2", default=None, help="data/gt2: also translate Gran Turismo 2 (Arcade and Simulation)")
     args = ap.parse_args()
 
     meta = json.load(open(os.path.join(args.data, "exe", "exes.json")))
+    import hashlib
+    boot = "SCUS_941.94"
+    if boot not in meta:
+        ap.error("expected Gran Turismo USA Rev 1")
+    with open(os.path.join(args.data, "exe", boot + ".bin"), "rb") as f:
+        if hashlib.sha256(f.read()).hexdigest() != "92ed13cea4096bc1eacfe26a20b3e6d6f22dc5ae909f13da75d9eda46949691b":
+            ap.error("unexpected boot executable revision")
     for idx, name in EXES.items():
         m = meta[name]
         data = open(os.path.join(args.data, "exe", name + ".img"), "rb").read()
@@ -356,9 +392,15 @@ def main():
         mod.seeds[m["entry"]] = 2
         MODULES.append(mod)
 
-    # data -> code pointers (each program only points into itself)
+    gt2_modules(args)
+
+    # data -> code pointers (each program only points into itself; a GT2 overlay also into its
+    # disc's main executable, which stays resident under it)
     for mod in MODULES:
-        scan_pointers(mod, [mod])
+        if mod.group is None:
+            scan_pointers(mod, [mod])
+        else:
+            scan_pointers(mod, [m for m in MODULES if m.group == mod.group and (m is mod or m.ovr % 10 == 1)])
 
     # --- discovery fixpoint ---
     # Strong seeds (entry, jal targets) are always decoded. Weak seeds (pointer scans /
@@ -396,6 +438,15 @@ def main():
                     for t in fn.calls:
                         if mod.contains(t) and mod.seeds.get(t, 0) < 2:
                             mod.seeds[t] = 2
+                        elif mod.group is not None and not mod.contains(t):
+                            # GT2: calls between the main executable and the overlays of its disc.
+                            # The main one is always resident (strong); an overlay may not hold a
+                            # function there (weak, checked like a pointer).
+                            for other in MODULES:
+                                if other.group == mod.group and other.contains(t):
+                                    strength = 2 if other.ovr % 10 == 1 else 1
+                                    if other.seeds.get(t, 0) < strength:
+                                        other.seeds[t] = strength
                     for v in fn.consts:
                         if mod.contains(v) and not (v & 3) and v not in mod.seeds:
                             mod.seeds[v] = 1
@@ -473,8 +524,12 @@ def emit_simple(i):
     if op == "divu":
         return f"DIVU(c, {rs}, {rt});"
     if op in ("addi", "addiu"):
+        if i.addr == 0x80051c6c and i.word == 0x2404007d:
+            return W(i.rt, "MEM_LH(0x80051c6cu)")
         return W(i.rt, f"{rs} + {i.simm & 0xFFFFFFFF:#x}u") if i.rt else ""
     if op == "slti":
+        if i.addr in (0x8002aa3c, 0x8002e548) and i.word == 0x28420002:
+            return W(i.rt, f"(int32_t){rs} < (int16_t)MEM_LH({i.addr:#x}u)")
         return W(i.rt, f"(int32_t){rs} < {i.simm}") if i.rt else ""
     if op == "sltiu":
         return W(i.rt, f"{rs} < {i.simm & 0xFFFFFFFF:#x}u") if i.rt else ""
@@ -561,7 +616,7 @@ class Emitter:
     def call_expr(self, target, ret):
         """C statement calling target (a direct jal/bal)."""
         mod = self.mod
-        if interp_only_target(mod, target):
+        if mod.group is not None or interp_only_target(mod, target):
             return f"rt_call(c, {target:#x}u, {ret:#x}u);"
         if (mod.ovr, target) in OVERRIDES:
             return f"{OVERRIDES[(mod.ovr, target)]}(c);"
@@ -571,7 +626,7 @@ class Emitter:
 
     def tail_expr(self, target):
         mod = self.mod
-        if interp_only_target(mod, target):
+        if mod.group is not None or interp_only_target(mod, target):
             return f"rt_jump(c, {target:#x}u, ra_entry); return;"
         if (mod.ovr, target) in OVERRIDES:
             return f"{OVERRIDES[(mod.ovr, target)]}(c); return;"

@@ -84,6 +84,52 @@ __asm__(
     "    popq %rbp\n"
     "    ret\n");
 #define RT_JMP_SP_OFFSET 64
+#elif defined(_WIN32) && defined(__i386__)
+// Win32 cdecl: save nonvolatile registers, the caller's stack and FP controls.
+__asm__(
+    ".text\n"
+    ".globl _rt_setjmp\n"
+    "_rt_setjmp:\n"
+    "    movl 4(%esp), %edx\n"
+    "    movl %ebx, 0(%edx)\n"
+    "    movl %ebp, 4(%edx)\n"
+    "    movl %esi, 8(%edx)\n"
+    "    movl %edi, 12(%edx)\n"
+    "    leal 4(%esp), %eax\n"
+    "    movl %eax, 16(%edx)\n"
+    "    movl (%esp), %eax\n"
+    "    movl %eax, 20(%edx)\n"
+    "    stmxcsr 24(%edx)\n"
+    "    fnstcw 28(%edx)\n"
+    "    xorl %eax, %eax\n"
+    "    ret\n"
+    ".globl _rt_longjmp\n"
+    "_rt_longjmp:\n"
+    "    movl 4(%esp), %edx\n"
+    "    movl 8(%esp), %eax\n"
+    "    testl %eax, %eax\n"
+    "    jnz 1f\n"
+    "    incl %eax\n"
+    "1:\n"
+    "    movl 0(%edx), %ebx\n"
+    "    movl 4(%edx), %ebp\n"
+    "    movl 8(%edx), %esi\n"
+    "    movl 12(%edx), %edi\n"
+    "    ldmxcsr 24(%edx)\n"
+    "    fldcw 28(%edx)\n"
+    "    movl 16(%edx), %esp\n"
+    "    jmp *20(%edx)\n"
+    ".globl _rt_run_on_stack\n"
+    "_rt_run_on_stack:\n"
+    "    pushl %ebp\n"
+    "    movl %esp, %ebp\n"
+    "    movl 8(%ebp), %esp\n"
+    "    andl $-16, %esp\n"
+    "    call *12(%ebp)\n"
+    "    movl %ebp, %esp\n"
+    "    popl %ebp\n"
+    "    ret\n");
+#define RT_JMP_SP_OFFSET 16
 #elif defined(__x86_64__) && defined(__ELF__)
 // x86-64 System V (Linux / Android, e.g. the Android emulator). Callee-saved: rbx, rbp,
 // r12-r15, rsp; no vector registers. Same offsets as the Win64 layout (rdi/rsi unused):
@@ -248,7 +294,7 @@ __asm__(
     ".size rt_run_on_stack, .-rt_run_on_stack\n");
 #define RT_JMP_SP_OFFSET 32
 #else
-#error "rt_setjmp/rt_longjmp are implemented for x86-64 (Win64, System V), AArch64 and ARM ELF only"
+#error "rt_setjmp/rt_longjmp are implemented for Win32, x86-64 (Win64, System V), AArch64 and ARM ELF only"
 #endif
 
 #include <stdint.h>

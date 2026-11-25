@@ -1,9 +1,17 @@
 // High-level emulation of the PS1 BIOS functions Gran Turismo uses, plus boot, Exec and memory cards.
+#include <cstdlib>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <cstdio>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "psx.h"
 #include "state.h"
@@ -96,32 +104,86 @@ static void card_format(MemCard& mc) {
     memcpy(last, d, 128);
     mc.dirty = true;
 }
+bool bios_flush_cards();
+// ---- memory card files --------------------------------------------------------------------
+// A card is saved as <name>.tmp, flushed to disk and only then swapped in, keeping the previous
+// version as <name>.bak. An interrupted save (power cut, killed process) therefore leaves either
+// the old or the new card, never a truncated one. A card that cannot be read is recovered from
+// the backup; if both are unusable the damaged file is kept as <name>.corrompido before a blank
+// card is created, so a save is never silently overwritten.
+static bool read_card_file(const std::string& path, std::vector<uint8_t>& out) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> data(128 * 1024 + 1, 0);
+    const size_t n = fread(data.data(), 1, data.size(), f);
+    fclose(f);
+    if (n != 128 * 1024 || data[0] != 'M' || data[1] != 'C') return false;
+    data.resize(128 * 1024);
+    out.swap(data);
+    return true;
+}
+
+static bool replace_file(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+    return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+
+static bool write_card_file(const std::string& path, const std::vector<uint8_t>& data) {
+    const std::string temporary = path + ".tmp", backup = path + ".bak";
+    FILE* f = fopen(temporary.c_str(), "wb");
+    if (!f) return false;
+    bool ok = fwrite(data.data(), 1, data.size(), f) == data.size() && fflush(f) == 0;
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(f)) == 0;
+#else
+    ok = ok && fsync(fileno(f)) == 0;
+#endif
+    ok = fclose(f) == 0 && ok;
+    if (!ok) {
+        remove(temporary.c_str());
+        return false;
+    }
+    std::vector<uint8_t> current;
+    if (read_card_file(path, current) && !replace_file(path, backup))
+        LOGW("memory card %s: could not keep a backup copy", path.c_str());
+    if (!replace_file(temporary, path)) {
+        LOGE("memory card %s: could not replace the card file", path.c_str());
+        return false;
+    }
+    return true;
+}
+
 static void card_load(int port, const std::string& path) {
     MemCard& mc = cards[port];
     mc.path = path;
-    FILE* f = fopen(path.c_str(), "rb");
-    if (f) {
-        mc.data.assign(128 * 1024, 0);
-        size_t n = fread(mc.data.data(), 1, mc.data.size(), f);
-        fclose(f);
-        if (n != mc.data.size() || mc.data[0] != 'M' || mc.data[1] != 'C') {
-            LOGW("memory card %s is invalid, formatting", path.c_str());
-            card_format(mc);
-        }
-    } else {
-        card_format(mc);
+    if (read_card_file(path, mc.data)) return;
+    FILE* exists = fopen(path.c_str(), "rb");
+    if (exists) fclose(exists);
+    if (read_card_file(path + ".bak", mc.data)) {
+        LOGW("memory card %s is %s, restored from %s.bak", path.c_str(), exists ? "damaged" : "missing", path.c_str());
+        mc.dirty = true;
+        bios_flush_cards();
+        return;
     }
+    if (exists) {
+        const std::string kept = path + ".corrompido";
+        LOGW("memory card %s is invalid and has no usable backup; kept as %s and created a blank card",
+             path.c_str(), kept.c_str());
+        replace_file(path, kept);
+    }
+    card_format(mc);
 }
-void bios_flush_cards() {
+bool bios_flush_cards() {
+    bool ok = true;
     for (auto& mc : cards) {
         if (!mc.dirty || mc.path.empty()) continue;
-        FILE* f = fopen(mc.path.c_str(), "wb");
-        if (f) {
-            fwrite(mc.data.data(), 1, mc.data.size(), f);
-            fclose(f);
-            mc.dirty = false;
-        }
+        if (write_card_file(mc.path, mc.data)) mc.dirty = false;
+        else { LOGE("Memory card write failed: %s", mc.path.c_str()); ok = false; }
     }
+    return ok;
 }
 
 struct CardFile {
@@ -517,17 +579,17 @@ static void call_b0(CPU* c, uint32_t fn) {
             f.pos += chunk;
         }
         v0 = done;
-        if (f.async) card_event_ok(true);
-        if (fn == 0x35) bios_flush_cards();
+        if (fn == 0x35 && !bios_flush_cards()) { v0 = 0xffffffff; deliver_event(0xF0000011, 0x8000); }
+        else if (f.async) card_event_ok(true);
         break;
     }
-    case 0x36: if (a0 < 16) files[a0].open = false; v0 = a0; bios_flush_cards(); break;
+    case 0x36: if (a0 < 16) files[a0].open = false; v0 = bios_flush_cards() ? a0 : 0xffffffff; break;
     case 0x3F: tty_out(read_cstr(a0) + "\n"); break;
     case 0x41: {  // format
         int port;
         std::string name;
         v0 = 0;
-        if (parse_card_path(read_cstr(a0), &port, &name)) { card_format(cards[port]); bios_flush_cards(); v0 = 1; }
+        if (parse_card_path(read_cstr(a0), &port, &name)) { card_format(cards[port]); v0 = bios_flush_cards() ? 1 : 0; }
         break;
     }
     case 0x42: {  // firstfile
@@ -547,8 +609,7 @@ static void call_b0(CPU* c, uint32_t fn) {
         std::string name;
         v0 = 0;
         if (parse_card_path(read_cstr(a0), &port, &name) && card_delete(cards[port], name)) {
-            bios_flush_cards();
-            v0 = 1;
+            v0 = bios_flush_cards() ? 1 : 0;
         }
         break;
     }
@@ -557,7 +618,7 @@ static void call_b0(CPU* c, uint32_t fn) {
         MemCard& mc = cards[(a0 >> 4) & 1];
         uint32_t sec = a1 & 1023;
         uint8_t* p = mc.data.data() + sec * 128;
-        if (fn == 0x4E) { for (int i = 0; i < 128; i++) p[i] = (uint8_t)MEM_LB(a2 + i); mc.dirty = true; bios_flush_cards(); }
+        if (fn == 0x4E) { for (int i = 0; i < 128; i++) p[i] = (uint8_t)MEM_LB(a2 + i); mc.dirty = true; if (!bios_flush_cards()) { deliver_event(0xF0000011, 0x8000); v0 = 0; break; } }
         else for (int i = 0; i < 128; i++) MEM_SB(a2 + i, p[i]);
         deliver_event(0xF0000011, 0x0004);
         v0 = 1;
@@ -566,6 +627,11 @@ static void call_b0(CPU* c, uint32_t fn) {
     case 0x56: v0 = 0x0000C000; break;  // GetC0Table (fake tables, see bios_boot)
     case 0x57: v0 = 0x0000C400; break;  // GetB0Table
     case 0x5B: break;  // ChangeClearPad
+    case 0x51:  // Krom2RawAdd: address of a Shift-JIS glyph in the BIOS ROM font. GT2 asks once at
+        // boot for the base (0x8140) and adds offsets itself. There is no ROM here (reads give 0),
+        // so its kanji come out blank instead of reading the kernel tables at address 0.
+        v0 = 0xBFC66000u;
+        break;
     default:
         LOGW("unimplemented B0:%02x (ra=%08x)", fn, c->r[31]);
         v0 = 0;
@@ -760,10 +826,153 @@ static void bios_exec(CPU* c, uint32_t hdr, uint32_t argc, uint32_t argv) {
 // Disc checks and loading the boot executable. Separate from bios_boot so its heap buffers
 // are gone before the game runs: bios_boot's frame stays on the emulation stack for the
 // whole game, and save states restore that stack in later sessions.
-static uint32_t boot_load(uint32_t* gp_out) {
+// ---- one engine for the three discs -----------------------------------------------------------
+// GT1 (SCUS-94194) runs on its recompiled code. Gran Turismo 2 (Arcade SCUS-94455, Simulation
+// SCUS-94488) boots the executable named in its SYSTEM.CNF and runs on the interpreter, with the
+// same video, sound, controls, save states and launcher integration.
+bool gt2_boot = false;
+
+std::string disc_boot_name() {
+    const auto config = read_disc_file("SYSTEM.CNF");
+    std::string contents(config.begin(), config.end());
+    for (size_t pos = 0; pos < contents.size();) {
+        size_t end = contents.find('\n', pos);
+        std::string line = contents.substr(pos, end - pos);
+        pos = end == std::string::npos ? contents.size() : end + 1;
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos) continue;
+        std::string key = line.substr(0, equals);
+        key.erase(std::remove_if(key.begin(), key.end(), [](unsigned char c) { return std::isspace(c); }), key.end());
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::toupper(c); });
+        if (key != "BOOT") continue;
+        const size_t colon = line.find(':', equals + 1);
+        if (colon == std::string::npos) break;
+        const size_t start = line.find_first_not_of(" \\/\t", colon + 1);
+        if (start == std::string::npos) break;
+        return line.substr(start, line.find_first_of("; \t\r", start) - start);
+    }
+    return "";
+}
+
+bool disc_is_recompiled() {
+    if (g_overlay_count <= 0) return false;
+    std::string name = disc_boot_name(), mine = g_overlays[0].name;
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::toupper(c); });
+    std::transform(mine.begin(), mine.end(), mine.begin(), [](unsigned char c) { return std::toupper(c); });
+    return name == mine;
+}
+
+// GT2's recompiled code (gen/recomp.py --gt2): the disc's main executable and the six overlays of
+// GT2.OVL, each checked against the hash of the file that was translated. On any mismatch (another
+// revision of the disc) nothing is registered and the game runs on the interpreter.
+extern "C" void* tinfl_decompress_mem_to_heap(const void* src, size_t src_len, size_t* out_len, int flags);
+
+static uint32_t fnv1a_bytes(const std::vector<uint8_t>& data) {
+    uint32_t h = 0x811C9DC5;
+    for (uint8_t x : data) h = (h ^ x) * 0x01000193;
+    return h;
+}
+
+static std::vector<uint8_t> gunzip(const uint8_t* p, size_t n) {
+    if (n < 18 || p[0] != 0x1F || p[1] != 0x8B || p[2] != 8) return {};
+    const uint8_t flags = p[3];
+    size_t at = 10;
+    if (flags & 4) { if (at + 2 > n) return {}; at += 2 + (p[at] | p[at + 1] << 8); }
+    if (flags & 8) { while (at < n && p[at]) ++at; ++at; }
+    if (flags & 16) { while (at < n && p[at]) ++at; ++at; }
+    if (flags & 2) at += 2;
+    if (at >= n) return {};
+    size_t out_len = 0;
+    void* out = tinfl_decompress_mem_to_heap(p + at, n - at, &out_len, 0);
+    if (!out) return {};
+    std::vector<uint8_t> result((uint8_t*)out, (uint8_t*)out + out_len);
+    free(out);
+    return result;
+}
+
+// GT2_NATIVE_SKIP=11,12 (tests): these modules stay on the interpreter
+static bool gt2_module_skipped(int index) {
+    const char* list = getenv("GT2_NATIVE_SKIP");
+    if (!list) return false;
+    for (const char* p = list; *p;) {
+        if (atoi(p) == index) return true;
+        while (*p && *p != ',') ++p;
+        if (*p) ++p;
+    }
+    return false;
+}
+
+static bool gt2_register_native(const std::string& boot, const std::vector<uint8_t>& exe) {
+    // Work in progress: the recompiled main executable still stops at the first warning screen
+    // (the overlays run fine). Until it is fixed, GT2's native code is only used for tests
+    // (GT2_NATIVE=1); the game runs on the interpreter.
+    if (!getenv("GT2_NATIVE")) return false;
+    const OverlayInfo* main = nullptr;
+    for (int k = 0; k < g_overlay_count; k++)
+        if (g_overlays[k].index >= 10 && g_overlays[k].index % 10 == 1 && boot == g_overlays[k].name) main = &g_overlays[k];
+    if (!main) return false;
+    if (fnv1a_bytes(exe) != main->hash) {
+        LOGW("%s differs from the translated executable: running on the interpreter", boot.c_str());
+        return false;
+    }
+    if (exe.size() < 2048 + main->size) return false;
+    const auto overlays = read_disc_file("GT2.OVL");
+    if (overlays.size() < 8) return false;
+    std::vector<std::vector<uint8_t>> images;
+    for (int k = 0; k < g_overlay_count; k++) {
+        const OverlayInfo& o = g_overlays[k];
+        if (o.index <= main->index || o.index > main->index + 8) continue;
+        if (fnv1a_bytes(overlays) != o.hash) {
+            LOGW("GT2.OVL differs from the translated one: running on the interpreter");
+            return false;
+        }
+        const int entry = o.index - main->index - 1;
+        uint32_t offset, size;
+        memcpy(&offset, overlays.data() + entry * 8, 4);
+        memcpy(&size, overlays.data() + entry * 8 + 4, 4);
+        if (offset >= overlays.size() || size > overlays.size() - offset) return false;
+        auto image = gunzip(overlays.data() + offset, size);
+        if (image.size() != o.size) return false;
+        images.push_back(std::move(image));
+        if (!gt2_module_skipped(o.index)) cpu_register_overlay_image(o.index, images.back().data(), images.back().size());
+    }
+    if (!gt2_module_skipped(main->index)) cpu_register_overlay_image(main->index, exe.data() + 2048, main->size);
+    LOGI("GT2: recompiled code for %s and %zu overlays", boot.c_str(), images.size());
+    return true;
+}
+
+static uint32_t boot_load_disc(uint32_t* gp_out, uint32_t* sp_out) {
+    const std::string name = disc_boot_name();
+    if (name.empty()) fatal("No boot executable in SYSTEM.CNF");
+    const auto exe = read_disc_file(name.c_str());
+    if (exe.size() < 2048 || memcmp(exe.data(), "PS-X EXE", 8) != 0) fatal("Invalid PS-X EXE: %s", name.c_str());
+    auto field = [&](size_t offset) {
+        uint32_t value;
+        memcpy(&value, exe.data() + offset, sizeof(value));
+        return value;
+    };
+    const uint32_t pc = field(0x10);
+    const uint32_t entry = PHYS(pc);
+    const uint32_t base = PHYS(field(0x18));
+    const uint32_t length = field(0x1C);
+    if (base >= sizeof(g_ram) || length > sizeof(g_ram) - base || length > exe.size() - 2048 || entry < base ||
+        entry - base >= length || pc % 4)
+        fatal("Invalid executable RAM bounds: %s", name.c_str());
+    memcpy(g_ram + base, exe.data() + 2048, length);
+    *gp_out = field(0x14);
+    *sp_out = field(0x30) ? field(0x30) + field(0x34) : 0x801FFF00;
+    const bool native = gt2_register_native(name, exe);
+    if (!native) g_pure_interp = true;
+    LOGI("booting %s: entry %08x, %u bytes (Gran Turismo 2, %s)", name.c_str(), pc, length,
+         native ? "recompiled code" : "interpreter");
+    return pc;
+}
+
+static uint32_t boot_load_gt1(uint32_t* gp_out) {
     // every executable must match the one that was recompiled
     for (int k = 0; k < g_overlay_count; k++) {
         const OverlayInfo& o = g_overlays[k];
+        if (o.index >= 10) continue;  // GT2 modules (gt2_register_native)
         std::vector<uint8_t> exe = read_disc_file(o.name);
         uint32_t h = 0x811C9DC5;
         for (uint8_t x : exe) h = (h ^ x) * 0x01000193;
@@ -773,21 +982,28 @@ static uint32_t boot_load(uint32_t* gp_out) {
         cpu_register_overlay_image(o.index, img.data(), img.size());
     }
 
-    // like the real BIOS: load the boot executable named in SYSTEM.CNF (SCUS_941.94, still packed)
-    std::vector<uint8_t> exe = read_disc_file("SCUS_941.94");
+    // The recompiler places the boot executable first in the verified overlay table.
+    const char* boot_name = g_overlays[0].name;
+    std::vector<uint8_t> exe = read_disc_file(boot_name);
     uint32_t pc, taddr, tsize;
     memcpy(&pc, &exe[0x10], 4);
     memcpy(gp_out, &exe[0x14], 4);
     memcpy(&taddr, &exe[0x18], 4);
     memcpy(&tsize, &exe[0x1C], 4);
     memcpy(g_ram + (taddr & 0x1FFFFF), exe.data() + 0x800, tsize);
-    LOGI("booting SCUS_941.94: entry %08x, %u bytes", pc, tsize);
+    LOGI("booting %s: entry %08x, %u bytes", boot_name, pc, tsize);
     return pc;
 }
 
+static uint32_t boot_load(uint32_t* gp_out, uint32_t* sp_out) {
+    if (gt2_boot) return boot_load_disc(gp_out, sp_out);
+    *sp_out = 0x801FFF00;  // SYSTEM.CNF: STACK = 801fff00
+    return boot_load_gt1(gp_out);
+}
+
 void bios_boot(CPU* c) {
-    uint32_t gp;
-    uint32_t pc = boot_load(&gp);
+    uint32_t gp, sp;
+    uint32_t pc = boot_load(&gp, &sp);
 
     // Fake kernel tables for PsyQ's memory card "patches" (_patch_card/_patch_card2): they
     // follow BIOS table pointers and copy fix-up code into kernel RAM. Point them at unused
@@ -798,7 +1014,7 @@ void bios_boot(CPU* c) {
     wr32(0xC400 + 0x5B * 4, 0x0000D000);     // B0[5B] ChangeClearPad
 
     c->r[28] = gp;
-    c->r[29] = 0x801FFF00;  // SYSTEM.CNF: STACK = 801fff00
+    c->r[29] = sp;
     c->r[30] = c->r[29];
     c->r[31] = 0xFFFFFFF0;
     c->cop0[12] = 0x40000000;  // COP2 usable, interrupts off (kernel enables them)

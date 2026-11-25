@@ -61,7 +61,7 @@ static double now_s() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-static void set_message(const std::string& m) {
+void set_message(const std::string& m) {
     message = m;
     message_time = now_s();
     LOGI("%s", m.c_str());
@@ -87,10 +87,20 @@ static void find_image(const char* exe_path) {
     uint64_t h = 1469598103934665603ull;
     if (FILE* f = fopen(exe_path, "rb")) {
         uint8_t buf[65536];
-        size_t n;
-        while ((n = fread(buf, 1, sizeof buf, f)) > 0) h = fnv(h, buf, n);
+        const auto* section = IMAGE_FIRST_SECTION(nt);
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            const auto& part = section[i];
+            h = fnv(h, (const uint8_t*)&part.VirtualAddress, sizeof(part.VirtualAddress));
+            if (fseek(f, part.PointerToRawData, SEEK_SET)) fatal("Cannot identify runtime build");
+            for (size_t left = part.SizeOfRawData; left;) {
+                size_t count = std::min(left, sizeof buf);
+                if (fread(buf, 1, count, f) != count) fatal("Cannot read runtime build");
+                h = fnv(h, buf, count);
+                left -= count;
+            }
+        }
         fclose(f);
-    }
+    } else fatal("Cannot open runtime for save-state identification");
     build_id = h;
 }
 static uint8_t* alloc_stack() {
@@ -173,8 +183,25 @@ void state_request_load(int slot) {
 }
 
 static std::string slot_path(int slot) {
-    make_dir("states");
-    return "states/slot" + std::to_string(slot) + ".gtss";
+#ifdef GT_ACHIEVEMENTS
+#if defined(_WIN32) && defined(__i386__)
+    make_dir("states-achievements-x86");
+    const char* folder = "states-achievements-x86/standard";
+#else
+    make_dir("states-achievements");
+    const char* folder = "states-achievements/standard";
+#endif
+#else
+#if defined(_WIN32) && defined(__i386__)
+    make_dir("states-unified-v2-x86");
+    const char* folder = g_data_dir == "practice" ? "states-unified-v2-x86/practice" : "states-unified-v2-x86/standard";
+#else
+    make_dir("states-unified-v2");
+    const char* folder = g_data_dir == "practice" ? "states-unified-v2/practice" : "states-unified-v2/standard";
+#endif
+#endif
+    make_dir(folder);
+    return std::string(folder) + "/slot" + std::to_string(slot) + ".gtss";
 }
 
 struct Header {
@@ -222,8 +249,9 @@ __attribute__((noinline)) static void save_file(int slot) {
     h.stack_len = (uintptr_t)stack_top - sp;
     h.data_len = data.size();
     memcpy(h.jb, point_jb, sizeof h.jb);
-    std::string path = slot_path(slot);
-    FILE* f = fopen(path.c_str(), "wb");
+    // written to a temporary file and swapped in, so an interrupted save keeps the previous state
+    std::string path = slot_path(slot), temporary = path + ".tmp";
+    FILE* f = fopen(temporary.c_str(), "wb");
     if (!f) {
         set_message("save failed: cannot write " + path);
         return;
@@ -231,6 +259,13 @@ __attribute__((noinline)) static void save_file(int slot) {
     bool ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite((void*)sp, 1, h.stack_len, f) == h.stack_len &&
               fwrite(data.data(), 1, data.size(), f) == data.size();
     ok = fclose(f) == 0 && ok;
+#ifdef _WIN32
+    ok = ok && MoveFileExA(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    ok = ok && rename(temporary.c_str(), path.c_str()) == 0;
+#endif
+    if (!ok) remove(temporary.c_str());
+    if (ok) frontend_save_state_preview(path);
     set_message(ok ? "saved slot " + std::to_string(slot) : "save failed: write error");
 }
 
@@ -301,6 +336,7 @@ __attribute__((noinline)) static void load_file(int slot) {
         LOGI("save state rebased: program %+lld, stack %+lld bytes (%zu words)", (long long)rb_img_delta,
              (long long)rb_stk_delta, rb_count);
     }
+    std::vector<uint8_t>().swap(data);
     load_stack.swap(stack);
     load_sp = (uintptr_t)stack_top - h.stack_len;
     set_message("loaded slot " + std::to_string(slot));

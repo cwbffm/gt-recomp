@@ -15,6 +15,7 @@ typedef struct CPU {
     uint32_t cop0[32];
     uint32_t gte_data[32];
     uint32_t gte_ctrl[32];
+    uint32_t clock_remainder;
 } CPU;
 
 typedef void (*RecompFunc)(CPU* c);
@@ -161,7 +162,20 @@ static inline void DIVU(CPU* c, uint32_t n, uint32_t d) {
 
 // ---- control flow / events ---------------------------------------------------
 void rt_check_events(CPU* c);
-#define CYC(n) (c->cycles += (n))
+extern int gt60_enabled;
+void gt60_off();  // hw.cpp: races back to 30 fps
+extern int arcade_timescale_enabled;
+extern int g_clock_multiplier;  // CPU clock with 60 fps races: 2x for GT1, more for GT2 (hw.cpp)
+static inline void rt_add_cpu_cycles(CPU* c, uint32_t ticks) {
+    if (!gt60_enabled) {
+        c->cycles += ticks;
+        return;
+    }
+    uint32_t adjusted = ticks + c->clock_remainder;
+    c->cycles += adjusted / (uint32_t)g_clock_multiplier;
+    c->clock_remainder = adjusted % (uint32_t)g_clock_multiplier;
+}
+#define CYC(n) rt_add_cpu_cycles(c, (n))
 #define CHECK_EVENTS(c) do { if ((c)->cycles >= (c)->next_event) rt_check_events(c); } while (0)
 
 #ifdef RECOMP_RET_CHECK

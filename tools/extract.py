@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Extract the code the recompiler needs from a Gran Turismo (USA, SCUS-94194) disc image.
+"""Extract code for Gran Turismo USA Rev 1 from a raw disc image or exported files.
 
-Usage: python tools/extract.py <disc.cue|disc.bin> [outdir=data]
+Usage: python tools/extract.py <disc.cue|disc.bin|extracted-folder> [outdir=data]
 
 GT's code is five PS-X executables that all load at 0x80010000 and replace each other:
 SCUS_941.94 (boot), GTOS.EXE, GTMENU.EXE, GTMAIN.EXE (race) and GTEND.EXE. Each one is
@@ -15,6 +15,7 @@ Writes:
 """
 import json
 import os
+import re
 import struct
 import sys
 
@@ -122,21 +123,40 @@ def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
     out = sys.argv[2] if len(sys.argv) > 2 else "data"
-    disc = Disc(resolve_bin(sys.argv[1]))
-    pvd = disc.sector(16)
-    assert pvd[1:6] == b"CD001", "not an ISO9660 image"
-    root = pvd[156:190]
-    files = {n: (l, s) for n, l, s in disc.walk(struct.unpack("<I", root[2:6])[0],
-                                               struct.unpack("<I", root[10:14])[0])}
-    cnf = disc.read(*files["SYSTEM.CNF"])
-    assert b"SCUS_941.94" in cnf, "expected Gran Turismo USA (SCUS-94194)"
+    source = sys.argv[1]
+    if os.path.isdir(source):
+        # Exported files supply executable bytes. They do not supply the disc sector map.
+        def get_file(name):
+            with open(os.path.join(source, name), "rb") as f:
+                return f.read()
+        files = None
+    else:
+        disc = Disc(resolve_bin(source))
+        pvd = disc.sector(16)
+        assert pvd[1:6] == b"CD001", "not an ISO9660 image"
+        root = pvd[156:190]
+        files = dict((name, (lba, size)) for name, lba, size in disc.walk(
+            struct.unpack("<I", root[2:6])[0], struct.unpack("<I", root[10:14])[0]))
+
+        def get_file(name):
+            return disc.read(*files[name])
+
+    cnf = get_file("SYSTEM.CNF")
+    match = re.search(rb"(?im)^BOOT[ \t]*=.*?(SCUS_941\.94);1", cnf)
+    if not match:
+        raise SystemExit("expected Gran Turismo USA Rev 1 SCUS-94194")
+    boot = match[1].decode("ascii").upper()
+    import hashlib
+    if hashlib.sha256(get_file(boot)).hexdigest() != "92ed13cea4096bc1eacfe26a20b3e6d6f22dc5ae909f13da75d9eda46949691b":
+        raise SystemExit("expected the USA Rev 1 boot executable")
     os.makedirs(os.path.join(out, "exe"), exist_ok=True)
-    with open(os.path.join(out, "disc.json"), "w") as f:
-        json.dump(files, f, indent=1)
+    if files is not None:
+        with open(os.path.join(out, "disc.json"), "w") as f:
+            json.dump(files, f, indent=1)
 
     meta = {}
-    for name in EXES:
-        exe = disc.read(*files[name])
+    for name in [boot, *EXES[1:]]:
+        exe = get_file(name)
         assert exe[:8] == b"PS-X EXE", name
         with open(os.path.join(out, "exe", name + ".bin"), "wb") as f:
             f.write(exe)
