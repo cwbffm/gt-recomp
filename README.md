@@ -20,6 +20,23 @@ O repositório não inclui imagens dos jogos nem os dados extraídos. Consulte a
 [guia do launcher](docs/launcher-windows.md). O launcher Windows tem builds para x86 e x64.
 O porte do launcher para Linux e macOS permanece em planejamento.
 
+## Capturas do launcher
+
+### Tela inicial
+
+![Tela inicial do GT Recomp com Gran Turismo e Gran Turismo 2](docs/images/gt-recomp-inicio.jpg)
+
+### Configurações
+
+#### Gráficos
+
+![Opções gráficas do GT Recomp](docs/images/gt-recomp-graficos.jpg)
+
+#### Memory Card
+
+![Configurações de Memory Card do GT Recomp](docs/images/gt-recomp-memory-card.jpg)
+
+
 As seções técnicas abaixo descrevem principalmente a implementação original do GT1.
 
 ## Layout
