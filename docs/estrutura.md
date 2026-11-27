@@ -13,6 +13,10 @@ A partir da raiz, use .\build.ps1 para o motor padrão x64. Use -Architecture x8
 
 Use .\launcher\windows\compilar-launcher.ps1 -BuildOnly para compilar apenas a interface. Para instalar, informe -InstallDir com o caminho da instalação existente.
 
+### Teste rápido de disco
+
+Use `tools/test.ps1 -Disc <imagem>` para rodar 300 quadros em uma pasta temporária isolada. Acrescente `-IdentifyOnly` para verificar apenas o disco. Use `-ExpectedDiscCode` junto com `-IdentifyOnly` para exigir a edição correta. Os códigos são 10, 11 e 12 para GT1, GT2 Arcade e GT2 Simulação USA e 20, 21 e 22 para os discos PAL equivalentes. Use `-Runtime <executável>` para testar outra build, incluindo x86. O teste usa áudio simulado e renderização por CPU.
+
 ## Linux e macOS
 
 Use o mesmo repositório Git nos três sistemas. O código do motor permanece compartilhado; cada plataforma gera seus próprios binários e pacote.

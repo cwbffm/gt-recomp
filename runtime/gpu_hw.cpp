@@ -1135,7 +1135,13 @@ bool start(SDL_Renderer* renderer, int scale, const Options& options, int mode, 
         if (dxgi) dxgi->Release();
     }
     // (only needed when the shader cache does not have the shaders yet)
-    static HMODULE lib = LoadLibraryA("d3dcompiler_47.dll");
+    static HMODULE lib = []() -> HMODULE {
+        wchar_t system_dir[MAX_PATH];
+        const UINT length = GetSystemDirectoryW(system_dir, MAX_PATH);
+        if (!length || length >= MAX_PATH) return nullptr;
+        const std::wstring compiler = std::wstring(system_dir, length) + L"\\d3dcompiler_47.dll";
+        return LoadLibraryW(compiler.c_str());
+    }();
     pD3DCompile fn = lib ? (pD3DCompile)(void*)GetProcAddress(lib, "D3DCompile") : nullptr;
     S.opt = options;
     char xbr_contrast[32], xbr_aa[32];

@@ -38,6 +38,12 @@ static uint8_t pad_exchange(int p, uint8_t tx, bool* ack) {
         return 0xFF;
     }
     if (!device_active[p]) return 0xFF;
+    // The digital pad only accepts the poll command. Replying to configuration
+    // commands makes the PAL GT1 pad library stay in its negotiation loop.
+    if (s == 1 && tx != 0x42 && !pad.analog) {
+        device_active[p] = false;
+        return 0xFF;
+    }
     uint8_t id = pad.analog ? 0x73 : 0x41;
     int nbytes = pad.analog ? 9 : 5;
     uint8_t r = 0xFF;

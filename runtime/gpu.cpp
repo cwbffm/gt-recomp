@@ -2302,7 +2302,7 @@ DisplayInfo gpu_display() {
     d.w = (disp_mode & 0x40) ? 368 : hres[disp_mode & 3];
     (void)idx;
     int lines = v_end - v_start;
-    if (lines <= 0 || lines > VBLANK_START_LINE + 16) lines = VBLANK_START_LINE;
+    if (lines <= 0 || lines > video_vblank_start() + 16) lines = video_vblank_start();
     d.h = (disp_mode & 0x24) == 0x24 ? lines * 2 : lines;
     d.x = disp_x;
     d.y = disp_y;

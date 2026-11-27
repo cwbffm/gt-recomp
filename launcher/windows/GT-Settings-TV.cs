@@ -28,6 +28,8 @@ sealed partial class Launcher
     static readonly string[] TvProfileNames = { "Leve · 2×", "Equilibrado · 4×", "Máximo · 8×", "Compatibilidade · 1×" };
     TvSettings tv;
     int uiSize;
+    bool graphicsAdvanced;
+    bool gt2DrawDistance;
     bool dpiPreference = true;
     // Efeitos de imagem do runtime (Direct3D 11), aplicados antes do FSR/CAS
     int aaMode = 1;       // anti-serrilhado ligado: 0 FXAA, 1 SMAA
@@ -58,9 +60,23 @@ sealed partial class Launcher
     {
         try
         {
-            string log = Path.Combine(Gt1DataFolder, "gt.log");
-            if (!File.Exists(log)) return null;
-            DateTime stamp = File.GetLastWriteTimeUtc(log);
+            string[] candidates = {
+                Path.Combine(Gt1DataFolder, "gt.log"),
+                Path.Combine(Gt1DataFolder, "pal", "gt.log"),
+                Path.Combine(DataFolder, "gt2", "arcade", "gt.log"),
+                Path.Combine(DataFolder, "gt2", "arcade", "pal", "gt.log"),
+                Path.Combine(DataFolder, "gt2", "simulation", "gt.log"),
+                Path.Combine(DataFolder, "gt2", "simulation", "pal", "gt.log")
+            };
+            string log = null;
+            DateTime stamp = DateTime.MinValue;
+            foreach (string path in candidates)
+            {
+                if (!File.Exists(path)) continue;
+                DateTime modified = File.GetLastWriteTimeUtc(path);
+                if (log == null || modified > stamp) { log = path; stamp = modified; }
+            }
+            if (log == null) return null;
             if (lastDrawing != null && stamp == lastDrawingStamp) return lastDrawing;
             string found = null;
             using (var reader = new StreamReader(new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
@@ -73,17 +89,17 @@ sealed partial class Launcher
                     if (at >= 0)
                     {
                         string name = line.Substring(at + 24).TrimEnd(')');
-                        found = "Última sessão: placa de vídeo · " + name;
+                        found = Translate("Última sessão: placa de vídeo") + " · " + name;
                         break;
                     }
                     if (line.Contains("drawing on the graphics card unavailable") || line.Contains("drawing: processor ("))
                     {
-                        found = "Última sessão: processador (a placa não pôde desenhar)";
+                        found = Translate("Última sessão: processador (a placa não pôde desenhar)");
                         break;
                     }
                     if (line.Contains("drawing: processor"))
                     {
-                        found = "Última sessão: processador";
+                        found = Translate("Última sessão: processador");
                         break;
                     }
                 }
@@ -248,9 +264,8 @@ sealed partial class Launcher
     void BuildTvSettings()
     {
         LoadTvPreferences();
-        LoadAchievementArt();
         LoadAchievementAccount();
-        tv = new TvSettings(this) { Dock = DockStyle.Fill, Visible = false, TabStop = true, AccessibleName = "Configurações" };
+        tv = new TvSettings(this) { Dock = DockStyle.Fill, Visible = false, TabStop = true, AccessibleName = Translate("Configurações") };
         dashboard.Controls.Add(tv);
         tv.BringToFront();
         status.TextChanged += delegate {
@@ -287,6 +302,8 @@ sealed partial class Launcher
                 if (entry.Length != 2) continue;
                 int value;
                 if (entry[0] == "gt2_disc" && Int32.TryParse(entry[1], out value) && value >= 0 && value <= 1) selectedGt2Disc = value;
+                else if (entry[0] == "language") { int language = Array.IndexOf(LanguageCodes, entry[1]); if (language >= 0) uiLanguage = language; }
+                else if (entry[0] == "gt2_draw_distance") gt2DrawDistance = entry[1] == "1";
                 else if (entry[0] == "dpi_aware") dpiPreference = entry[1].Trim() != "0";
                 else if (entry[0] == "aa_mode" && Int32.TryParse(entry[1], out value) && value >= 0 && value <= 1) aaMode = value;
                 else if (entry[0] == "bloom" && Int32.TryParse(entry[1], out value) && value >= 0 && value <= 2) bloomLevel = value;
@@ -314,17 +331,25 @@ sealed partial class Launcher
 
     void SaveTvPreferences()
     {
+        tvPreferencesPending = true;
+        SchedulePreferenceWrite();
+    }
+
+    void WriteTvPreferences()
+    {
         try
         {
             Directory.CreateDirectory(LauncherDataFolder);
             File.WriteAllLines(TvPreferences, new[] {
                 "gt2_disc=" + selectedGt2Disc,
+                "language=" + LanguageCodes[uiLanguage],
+                "gt2_draw_distance=" + (gt2DrawDistance ? "1" : "0"),
                 "ui_size=" + uiSize, "dpi_aware=" + (dpiPreference ? "1" : "0"),
                 "aa_mode=" + aaMode, "bloom=" + bloomLevel, "draw_mode=" + drawMode, "color_lut=" + colorLut, "bezel_gt2=" + gt2Bezel, "memcard_folder=" + memcardFolder,
                  "favorite_game=" + favoriteGame }.Concat(memcardSynced.Select((hash, index) => "memcard_global_sync_" + index + "=" + hash)));
         }
-        catch (IOException) { status.Text = "Não foi possível salvar as configurações nesta pasta."; }
-        catch (UnauthorizedAccessException) { status.Text = "Sem permissão para salvar as configurações nesta pasta."; }
+        catch (IOException) { status.Text = Translate("Não foi possível salvar as configurações nesta pasta."); }
+        catch (UnauthorizedAccessException) { status.Text = Translate("Sem permissão para salvar as configurações nesta pasta."); }
     }
 
     // ---- linhas ----------------------------------------------------------------------------
@@ -336,9 +361,10 @@ sealed partial class Launcher
         public Func<bool> Enabled = () => true;
         public Action<int> Change;     // ◀ ▶; null quando a linha não tem valor para trocar
         public Action Activate;        // A / Enter / clique
-        public bool Toggle, Info;
+        public bool Toggle, Info, Group;
         public Func<int> Level;        // 0–100: barra sob o valor (volume)
         public Func<IEnumerable<string>> Options;  // todos os valores possíveis: a coluna cabe o mais longo
+        public string[] Regions;
         public string BadgeKey;
         public string StatePath;       // estado rápido: miniatura no painel ao lado
     }
@@ -402,15 +428,41 @@ sealed partial class Launcher
         return new TvRow { Title = title, Info = true, Value = value ?? (() => ""), Help = () => help ?? "" };
     }
 
+    string GraphicsSummary()
+    {
+        bool gt2 = busy ? sessionGt2 : pictureHome != null && pictureHome.IsGt2Selected;
+        int slot = gt2 ? selectedGt2Disc + 1 : 0;
+        string title = gt2 ? (slot == 1 ? "GT2 Arcade" : "GT2 Simulação") : "Gran Turismo";
+        bool pal = File.Exists(europeanDiscs[slot]), usa = File.Exists(americanDiscs[slot]);
+        string region = busy ? (sessionPal ? "PAL 50 Hz" : "NTSC 60 Hz")
+            : pal && usa ? "PAL / NTSC" : pal ? "PAL 50 Hz" : usa ? "NTSC 60 Hz" : "Disco ausente";
+        int internalScale = InternalScales[Math.Max(0, scale.SelectedIndex)];
+        string resolution = internalScale == 0 ? "Escala automática" : internalScale + "× interno";
+        return title + " · " + region + " · " + resolution + " · " + aspect.Text;
+    }
+
+    static TvRow TvGroup(string title)
+    {
+        return new TvRow { Title = title, Info = true, Group = true };
+    }
+
+    bool HasOnlyEuropeanDiscs()
+    {
+        bool anyUsa = americanDiscs.Any(p => File.Exists(p));
+        bool anyPal = europeanDiscs.Any(p => File.Exists(p));
+        return !anyUsa && anyPal;
+    }
+
     List<TvRow> TvRows(int section, int game)
     {
         var rows = new List<TvRow>();
         switch (section)
         {
-            case 0:
+            case 0: {
+                rows.Add(TvGroup("Qualidade"));
                 rows.Add(new TvRow {
                     Title = "Perfil",
-                    Help = () => "Ajusta tudo de uma vez. Indicado para este PC: " + TvProfileNames[RecommendedProfile()] + ".",
+                    Help = () => Translate("Ajusta tudo de uma vez. Indicado para este PC:") + " " + Translate(TvProfileNames[RecommendedProfile()]) + ".",
                     Value = () => { int p = MatchingProfile(); return p >= 0 ? TvProfileNames[p] : "Personalizado"; },
                     Options = () => TvProfileNames.Concat(new[] { "Personalizado" }),
                     Change = step => {
@@ -421,6 +473,19 @@ sealed partial class Launcher
                     },
                     Activate = () => ApplyProfile((MatchingProfile() + 1) % TvProfileNames.Length)
                 });
+                rows.Add(TvChoice("Resolução interna", scale, () => drawMode == 2
+                    ? "Quanto maior, mais nítido e mais pesado para o processador."
+                    : "Quanto maior, mais nítido. Com a placa de vídeo, 8× roda leve."));
+                rows.Add(TvGroup("Tela"));
+                rows.Add(TvChoice("Proporção", aspect, () => "Escolha 4:3, 16:9, 21:9 ou preencher."));
+                rows.Add(TvInfo("Cor do jogo", () => trueColor.Checked ? "24 bits" : "15 bits", null));
+                rows.Add(new TvRow {
+                    Title = "Ajustes avançados",
+                    Value = () => graphicsAdvanced ? "Recolher" : "Expandir",
+                    Activate = () => { graphicsAdvanced = !graphicsAdvanced; tv.Rebuild(false); }
+                });
+                if (!graphicsAdvanced) break;
+
                 rows.Add(TvChoice("Placa de vídeo", videoAdapter, () => adapterStatus.Text));
                 rows.Add(TvChoice("Apresentação gráfica", rendererChoice, () => "Direct3D 11 é o recomendado. Vulkan (DXVK) é a alternativa."));
                 // quem desenha o jogo: a placa de vídeo (rápido em qualquer resolução) ou o processador
@@ -443,9 +508,6 @@ sealed partial class Launcher
                     () => UseModernRuntime));
                 rows.Add(TvToggle("Sincronização vertical", videoSync,
                     "Evita cortes na imagem. Com G-SYNC, FreeSync ou Smooth Motion no driver, pode ficar desligada."));
-                rows.Add(TvChoice("Resolução interna", scale, () => drawMode == 2
-                    ? "Quanto maior, mais nítido e mais pesado para o processador."
-                    : "Quanto maior, mais nítido. Com a placa de vídeo, 8× roda leve."));
                 // Filtro de saída com a intensidade do CAS dentro da própria lista
                 rows.Add(TvCombined("Filtro de saída",
                     new[] { outputFilter.GetItemText(outputFilter.Items[0]), outputFilter.GetItemText(outputFilter.Items[1]),
@@ -478,8 +540,24 @@ sealed partial class Launcher
                         : smoothHud.Checked ? "Contornos arredondados nas letras, números, velocímetro e menus."
                         : "Pixels originais do PlayStation.",
                     () => smoothHud.Enabled));
-                rows.Add(TvToggle("Corridas a 60 fps", races60,
-                    "O dobro de quadros nas corridas, na velocidade certa e com fumaça e retrovisor. Pesa o dobro no processador; se não der, volta a 30."));
+                rows.Add(new TvRow {
+                    Title = "Distância de desenho (GT2)",
+                    Help = () => "Usa em corrida a distância dos replays no GT2 USA e PAL. Usa o interpretador e desativa as conquistas nesta sessão.",
+                    Value = () => gt2DrawDistance ? "Ligado" : "Desligado",
+                    Change = step => { gt2DrawDistance = step > 0; SaveTvPreferences(); },
+                    Activate = () => { gt2DrawDistance = !gt2DrawDistance; SaveTvPreferences(); },
+                    Toggle = true
+                });
+                rows.Add(new TvRow {
+                    Title = "Corridas a 60 fps", Toggle = true,
+                    Help = () => HasOnlyEuropeanDiscs()
+                        ? "Disponível apenas nos discos americanos (USA/NTSC). Nos discos europeus (PAL) as corridas rodam no ritmo original de 50 Hz."
+                        : "Somente discos americanos. Dobra os quadros das corridas e volta a 30 FPS se o computador não acompanhar.",
+                    Value = () => HasOnlyEuropeanDiscs() ? "Somente EUA" : (races60.Checked ? "Ligado" : "Desligado"),
+                    Enabled = () => races60.Enabled && !HasOnlyEuropeanDiscs(),
+                    Change = step => races60.Checked = step > 0,
+                    Activate = () => races60.Checked = !races60.Checked
+                });
                 rows.Add(TvToggle("Cor de 24 bits", trueColor, "Degradês lisos no céu e nas sombras, sem a trama de pontos do PlayStation."));
                 // Geometria: PGXP e a perspectiva correta (que depende dele) numa escolha só
                 rows.Add(TvCombined("Geometria", new[] { "Original", "Estável (PGXP)", "Estável + perspectiva" },
@@ -523,22 +601,34 @@ sealed partial class Launcher
                 rows.Add(TvToggle("Menos cintilação ao longe", textureLod, "Asfalto, cercas e placas distantes param de tremer em movimento."));
                 rows.Add(TvToggle("Altura em escala inteira", integerScaling, "Só com pixels originais ou CRT. FSR e CAS usam a tela inteira."));
                 break;
+            }
             case 1:
+                rows.Add(TvGroup("Janela e monitor"));
                 rows.Add(TvToggle("Jogar em tela cheia", fullscreenAtStartup, "Esc volta à janela; Select + Start abre o menu da sessão."));
                 rows.Add(TvChoice("Monitor do launcher", monitorChoice, () => "Onde o launcher abre ao iniciar."));
-                rows.Add(TvChoice("Proporção", aspect, () => "4:3 é a imagem original; 16:9 estica para telas largas."));
+                rows.Add(TvGroup("Durante o jogo"));
                 rows.Add(TvCombined("Painel ao jogar", new[] { "Desligado", "À direita", "À esquerda" },
                     () => !showOverlayAtStartup.Checked ? 0 : 1 + Math.Max(0, panelPosition.SelectedIndex),
                     i => { if (i > 0) panelPosition.SelectedIndex = i - 1; showOverlayAtStartup.Checked = i > 0; },
                     () => "Painel lateral com as opções rápidas durante o jogo, e o lado em que ele aparece.",
                     () => showOverlayAtStartup.Enabled));
-                rows.Add(TvToggle("Velocímetro em km/h", metricSpeedometer, "Troca mph por km/h no painel do carro (no GT2 também peso em kg e distâncias em metros)."));
+                rows.Add(new TvRow {
+                    Title = "Velocímetro em km/h", Toggle = true,
+                    Help = () => HasOnlyEuropeanDiscs()
+                        ? "Os discos europeus (PAL) já usam km/h nativamente. Esta opção serve apenas para os discos americanos (USA/NTSC)."
+                        : "Troca mph por km/h no painel do carro (no GT2 também peso em kg e distâncias em metros).",
+                    Value = () => HasOnlyEuropeanDiscs() ? "PAL já usa km/h" : (metricSpeedometer.Checked ? "Ligado" : "Desligado"),
+                    Enabled = () => metricSpeedometer.Enabled && !HasOnlyEuropeanDiscs(),
+                    Change = step => metricSpeedometer.Checked = step > 0,
+                    Activate = () => metricSpeedometer.Checked = !metricSpeedometer.Checked
+                });
                 rows.Add(TvCombined("Contador de FPS",
                     new[] { "Desligado" }.Concat(fpsPosition.Items.Cast<object>().Select(item => fpsPosition.GetItemText(item))).ToArray(),
                     () => !showFps.Checked ? 0 : 1 + Math.Max(0, fpsPosition.SelectedIndex),
                     i => { if (i > 0) fpsPosition.SelectedIndex = i - 1; showFps.Checked = i > 0; },
                     () => "Conta os quadros apresentados pelo jogo, no canto escolhido.",
                     () => showFps.Enabled));
+                rows.Add(TvGroup("Som e vídeos"));
                 rows.Add(new TvRow {
                     Title = "Volume inicial", Help = () => "Volume do jogo ao abrir. Durante o jogo ele muda no painel.",
                     Value = () => defaultVolume.Value + "%", Level = () => defaultVolume.Value, Options = () => new[] { "100%" },
@@ -551,6 +641,7 @@ sealed partial class Launcher
                     i => { movieFilter.SelectedIndex = i / 2; movieFourThree.Checked = i % 2 == 0; },
                     () => "Suaves passa os vídeos pelo mesmo filtro do jogo. Em 4:3 eles não esticam junto com a imagem em 16:9.",
                     () => movieFilter.Enabled));
+                rows.Add(TvGroup("Imagem e interface"));
                 rows.Add(TvToggle("Recortar bordas", cropEdges, "Corta 2,5% de cada lado, como as TVs de tubo faziam."));
                 rows.Add(new TvRow {
                     Title = "Nitidez em telas com escala", Toggle = true,
@@ -573,17 +664,20 @@ sealed partial class Launcher
                 });
                 break;
             case 2:
+                rows.Add(TvGroup("Jogadores"));
                 rows.Add(TvInfo("Jogador 1", () => TvPlayer(0), null));
                 rows.Add(TvInfo("Jogador 2", () => TvPlayer(1), null));
                 rows.Add(TvToggle("Ativar controle 2", enablePlayerTwo, "Desligue se um segundo controle atrapalhar o primeiro."));
                 rows.Add(TvAction("Procurar controles", "Atualizar", async () => { await ListDevices(); tv.Invalidate(); },
                     "Use depois de ligar ou trocar um controle.", null));
+                rows.Add(TvGroup("Atalhos"));
                 rows.Add(TvInfo("Menu da sessão no jogo", () => "Select + Start", "Também abre com Esc no teclado."));
                 rows.Add(TvInfo("Tela cheia", () => "F11", null));
                 rows.Add(TvInfo("Salvar / carregar estado", () => "F5 / F6", null));
                 rows.Add(TvInfo("Teclado no jogo", () => "Setas · Enter · C · V", "Direção, Start, confirmar e voltar."));
                 break;
             case 3:
+                rows.Add(TvGroup("Moldura do jogo"));
                 rows.Add(new TvRow {
                     Title = "Moldura lateral",
                     Help = () => "Aparece em tela cheia em 4:3 e 16:9. Em 16:9, a imagem diminui para abrir espaço nas laterais.",
@@ -597,6 +691,7 @@ sealed partial class Launcher
                         "Acrescenta imagens suas à lista de molduras.", null));
                 break;
             case 4:
+                rows.Add(TvGroup("Cartões compartilhados"));
                 for (int slot = 1; slot <= 2; slot++)
                 {
                     int card = slot;
@@ -604,8 +699,8 @@ sealed partial class Launcher
                     string[] actions = { "Exportar", "Importar", "Formatar" };
                     Func<int> selected = () => File.Exists(path) ? tvMemoryAction[card - 1] : 1;
                     rows.Add(new TvRow {
-                        Title = "Cartão " + card,
-                        Help = () => DescribeMemoryCard(path) + " · Compartilhado entre GT1 e GT2. Use ← → para escolher a ação.",
+                        Title = Translate("Cartão") + " " + card,
+                        Help = () => DescribeMemoryCard(path) + " · " + Translate("Compartilhado entre GT1 e GT2. Use ← → para escolher a ação."),
                         Value = () => actions[selected()],
                         Options = () => actions,
                         Enabled = () => !busy,
@@ -628,9 +723,9 @@ sealed partial class Launcher
                 rows.Add(new TvRow {
                     Title = "Pasta dos cartões",
                     Help = () => tvFolderReset && memcardFolder != ""
-                        ? "Volta a usar só data/memory_card. A pasta " + memcardFolder + " não é apagada; o launcher só para de sincronizar com ela."
+                        ? String.Format(Translate("Volta a usar só data/memory_card. A pasta {0} não é apagada; o launcher só para de sincronizar com ela."), memcardFolder)
                         : memcardFolder == "" ? "Os cartões ficam em data/memory_card. Escolha uma pasta (nuvem, emulador) para sincronizar."
-                        : memcardFolder + " · sincroniza ao iniciar e fechar o jogo. Enter escolhe outra pasta.",
+                        : memcardFolder + " · " + Translate("sincroniza ao iniciar e fechar o jogo. Enter escolhe outra pasta."),
                     Value = () => tvFolderReset && memcardFolder != "" ? "Voltar para data/memory_card"
                         : memcardFolder == "" ? "data/memory_card (padrão)" : Path.GetFileName(memcardFolder.TrimEnd('\\', '/')),
                     Enabled = () => !busy,
@@ -641,7 +736,7 @@ sealed partial class Launcher
                             memcardFolder = "";
                             for (int index = 0; index < memcardSynced.Length; index++) memcardSynced[index] = "";
                             SaveTvPreferences();
-                            status.Text = "Os cartões voltaram a ficar só em data.";
+                            status.Text = Translate("Os cartões voltaram a ficar só em data.");
                         }
                         else ChooseMemoryCardFolder();
                         tvFolderReset = false;
@@ -652,13 +747,14 @@ sealed partial class Launcher
                     Directory.CreateDirectory(MemoryCardFolder);
                     OpenLocalItem(MemoryCardFolder);
                 }, "Pasta dos cartões compartilhados pelos três discos.", null));
-                rows.Add(TvInfo("Estados rápidos", () => savedStatePaths.Count == 0 ? "Nenhum" : savedStatePaths.Count + " salvos",
+                rows.Add(TvGroup("Estados rápidos"));
+                rows.Add(TvInfo("Estados salvos", () => savedStatePaths.Count == 0 ? "Nenhum" : savedStatePaths.Count + " " + Translate("salvos"),
                     "Valem só para esta versão do jogo e não vão para outros aparelhos. O progresso fica no Memory Card."));
                 for (int i = 0; i < savedStatePaths.Count; i++)
                 {
                     string state = savedStatePaths[i];
                     rows.Add(new TvRow {
-                        Title = "Estado " + Path.GetFileNameWithoutExtension(state).Replace("slot", "").TrimStart('0').PadLeft(1, '0'),
+                        Title = Translate("Estado") + " " + Path.GetFileNameWithoutExtension(state).Replace("slot", "").TrimStart('0').PadLeft(1, '0'),
                         Value = () => File.Exists(state) ? File.GetLastWriteTime(state).ToString("dd/MM HH:mm") : "",
                         StatePath = state,
                         Activate = () => { }
@@ -666,19 +762,22 @@ sealed partial class Launcher
                 }
                 break;
             case 5:
+                rows.Add(TvGroup("Conta e conquistas"));
                 AddAchievementRows(rows, game);
                 break;
             default:
-                // mesmo formato nas três linhas: como o código roda · onde roda
-                rows.Add(TvInfo("Gran Turismo 1", () => "SCUS-94194 · USA Rev 1",
-                    "Execução híbrida para Windows · código recompilado e interpretador do GT Recomp."));
-                rows.Add(TvInfo("Gran Turismo 2 — Arcade", () => "SCUS-94455 · USA v1.1",
-                    "Execução híbrida para Windows · código recompilado e interpretador do GT Recomp."));
-                rows.Add(TvInfo("Gran Turismo 2 — Simulação", () => "SCUS-94488 · USA v1.2",
-                    "Execução híbrida para Windows · código recompilado e interpretador do GT Recomp."));
-                rows.Add(TvAction("Pasta do jogo", "Abrir", () => OpenLocalItem(GameFolder), "Imagens dos três discos.", null));
+                rows.Add(TvCombined("Idioma do launcher", LanguageNames, () => uiLanguage, SetUiLanguage,
+                    () => "Altera o idioma da interface. O idioma do jogo depende do disco.", () => true));
+                rows.Add(new TvRow { Title = "Jogo", Regions = new[] { "Estados Unidos (NTSC)", "Europa (PAL)" }, Info = true });
+                rows.Add(new TvRow { Title = "Gran Turismo 1", Regions = new[] { "SCUS-94194  ·  Rev 1", "SCES-00984" }, Info = true });
+                rows.Add(new TvRow { Title = "Gran Turismo 2 — Arcade", Regions = new[] { "SCUS-94455  ·  v1.1", "SCES-02380" }, Info = true });
+                rows.Add(new TvRow { Title = "Gran Turismo 2 — Simulação", Regions = new[] { "SCUS-94488  ·  v1.2", "SCES-12380" }, Info = true });
+                rows.Add(TvInfo("Execução no Windows", () => "",
+                    "GT1: híbrido nos EUA e interpretador no PAL. GT2 Arcade e Simulação: interpretador do GT Recomp em NTSC e PAL."));
+                rows.Add(TvGroup("Arquivos e diagnóstico"));
+                rows.Add(TvAction("Pasta do jogo", "Abrir", () => OpenLocalItem(GameFolder), "Imagens de disco dos dois jogos.", null));
                 rows.Add(TvAction("Log global", "Abrir", OpenGlobalGameLog,
-                    "Último registro disponível de cada um dos três discos.", null));
+                    "Registros das sessões dos discos americanos e europeus.", null));
                 break;
         }
         return rows;
@@ -691,9 +790,11 @@ sealed partial class Launcher
             Path.Combine(DataFolder, "gt2", "simulation") };
         var report = new StringBuilder();
         for (int i = 0; i < names.Length; i++)
+        foreach (string region in new[] { "USA", "PAL" })
         {
-            report.AppendLine("=== " + names[i] + " ===");
-            string log = Path.Combine(folders[i], "gt.log");
+            report.AppendLine("=== " + names[i] + " / " + region + " ===");
+            string folder = region == "PAL" ? Path.Combine(folders[i], "pal") : folders[i];
+            string log = Path.Combine(folder, "gt.log");
             try
             {
                 using (var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
@@ -732,7 +833,15 @@ sealed partial class Launcher
     {
         public string Code = "", Title = "";
         public readonly List<int> Blocks = new List<int>();
-        public int Game { get { return Code == "SCUS-94194" ? 1 : Code == "SCUS-94455" || Code == "SCUS-94488" ? 2 : 0; } }
+        public int Game
+        {
+            get
+            {
+                if (Code == "SCUS-94194" || Code == "SCES-00984") return 1;
+                if (Code == "SCUS-94455" || Code == "SCUS-94488" || Code == "SCES-02380" || Code == "SCES-12380") return 2;
+                return 0;
+            }
+        }
     }
 
     readonly Dictionary<string, KeyValuePair<DateTime, List<CardSave>>> cardCache =
@@ -847,9 +956,9 @@ sealed partial class Launcher
             try
             {
                 byte[] data = ReadCardImage(path);
-                if (data == null) throw new IOException("O cartão " + card + " está danificado.");
+                if (data == null) throw new IOException(String.Format(Translate("O cartão {0} está danificado."), card));
                 File.WriteAllBytes(dialog.FileName, data);
-                status.Text = "Cartão " + card + " exportado: " + Path.GetFileName(dialog.FileName) + ".";
+                status.Text = String.Format(Translate("Cartão {0} exportado: {1}."), card, Path.GetFileName(dialog.FileName));
             }
             catch (IOException ex) { status.Text = ex.Message; }
             catch (UnauthorizedAccessException ex) { status.Text = ex.Message; }
@@ -861,29 +970,32 @@ sealed partial class Launcher
         if (busy) return;
         if (memcardFolder != "")
         {
-            MessageBox.Show(this, "Em Pasta dos cartões, volte para a pasta padrão antes de formatar. A cópia externa será preservada.",
-                "Memory Card", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, Translate("Em Pasta dos cartões, volte para a pasta padrão antes de formatar. A cópia externa será preservada."),
+                Translate("Memory Card"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         string path = MemoryCardPath(card);
         if (!File.Exists(path)) return;
         string cardName = Path.GetFileName(path);
         if (File.Exists(Path.Combine(Gt1DataFolder, cardName)) ||
+            File.Exists(Path.Combine(Gt1DataFolder, "pal", cardName)) ||
             File.Exists(Path.Combine(DataFolder, "gt2", "arcade", cardName)) ||
-            File.Exists(Path.Combine(DataFolder, "gt2", "simulation", cardName)))
+            File.Exists(Path.Combine(DataFolder, "gt2", "arcade", "pal", cardName)) ||
+            File.Exists(Path.Combine(DataFolder, "gt2", "simulation", cardName)) ||
+            File.Exists(Path.Combine(DataFolder, "gt2", "simulation", "pal", cardName)))
         {
-            MessageBox.Show(this, "Abra e feche o jogo da sessão anterior para recuperar a cópia temporária antes de formatar.",
-                "Memory Card", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, Translate("Abra e feche o jogo da sessão anterior para recuperar a cópia temporária antes de formatar."),
+                Translate("Memory Card"), MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
-        if (MessageBox.Show(this, "Formatar o cartão " + card + "? Todos os saves do GT1 e do GT2 neste cartão serão removidos. Uma cópia do cartão anterior ficará na pasta dos cartões.",
-                "Formatar Memory Card", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        if (MessageBox.Show(this, String.Format(Translate("Formatar o cartão {0}? Todos os saves do GT1 e do GT2 neste cartão serão removidos. Uma cópia do cartão anterior ficará na pasta dos cartões."), card),
+                Translate("Formatar Memory Card"), MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
         try
         {
             File.Copy(path, path + ".antes-formatar-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fffffff") + ".bak");
             WriteAtomic(path, CreateBlankMemoryCard());
-            status.Text = "Cartão " + card + " formatado.";
+            status.Text = String.Format(Translate("Cartão {0} formatado."), card);
         }
         catch (IOException ex) { MessageBox.Show(this, ex.Message, "Memory Card"); }
         catch (UnauthorizedAccessException ex) { MessageBox.Show(this, ex.Message, "Memory Card"); }
@@ -922,21 +1034,21 @@ sealed partial class Launcher
                 byte[] data = ReadCardImage(dialog.FileName);
                 if (data == null)
                 {
-                    MessageBox.Show(this, "Este arquivo não é um Memory Card de PS1 (128 KB).", "Memory Card",
+                    MessageBox.Show(this, Translate("Este arquivo não é um Memory Card de PS1 (128 KB)."), Translate("Memory Card"),
                         MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 var saves = ParseCard(data);
-                string list = saves.Count == 0 ? "cartão vazio" : String.Join(", ", saves.Select(SaveName).Distinct().ToArray());
+                string list = saves.Count == 0 ? Translate("cartão vazio") : String.Join(", ", saves.Select(SaveName).Distinct().ToArray());
                 string path = MemoryCardPath(card);
                 string backup = Path.Combine(MemoryCardFolder, "memcard" + card + ".antes-importar-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".mcd");
-                if (MessageBox.Show(this, "Substituir o cartão " + card + " pelo arquivo escolhido (" + list + ")?\n\n" +
-                        (File.Exists(path) ? "O cartão atual fica guardado em data como " + Path.GetFileName(backup) + "." : ""),
-                        "Memory Card", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                if (MessageBox.Show(this, String.Format(Translate("Substituir o cartão {0} pelo arquivo escolhido ({1})?"), card, list) + "\n\n" +
+                        (File.Exists(path) ? String.Format(Translate("O cartão atual fica guardado em data como {0}."), Path.GetFileName(backup)) : ""),
+                        Translate("Memory Card"), MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                 if (File.Exists(path)) File.Copy(path, backup, false);
                 WriteAtomic(path, data);
                 if (!SyncMemoryCards(false)) return;
-                status.Text = "Cartão " + card + " importado.";
+                status.Text = String.Format(Translate("Cartão {0} importado."), card);
             }
             catch (IOException ex) { status.Text = ex.Message; }
             catch (UnauthorizedAccessException ex) { status.Text = ex.Message; }
@@ -972,8 +1084,9 @@ sealed partial class Launcher
     // launcher fechou sem trazer o save de volta (queda de energia, travamento), a cópia do GT2 não
     // bate mais com essa assinatura: o progresso dela é trazido primeiro, e nada é sobrescrito sem
     // backup. Se os dois lados mudaram, a pessoa escolhe qual usar e o outro fica guardado.
-    bool ShareSessionCards(string folder, bool beforeGame)
+    bool ShareSessionCards(string folder, bool beforeGame, out bool pendingConflict)
     {
+        pendingConflict = false;
         try
         {
             Directory.CreateDirectory(folder);
@@ -982,7 +1095,8 @@ sealed partial class Launcher
             {
                 string global = MemoryCardPath(card), copy = Path.Combine(folder, "memcard" + card + ".mcd");
                 string handedFile = copy + ".entregue";
-                string handed = File.Exists(handedFile) ? File.ReadAllText(handedFile).Trim() : "";
+                bool hasHandoff = File.Exists(handedFile);
+                string handed = hasHandoff ? File.ReadAllText(handedFile).Trim() : "";
                 byte[] shared = File.Exists(global) ? ReadCardImage(global) : null;
                 byte[] own = File.Exists(copy) ? ReadCardImage(copy) : null;
                 if ((File.Exists(global) && shared == null) || (File.Exists(copy) && own == null))
@@ -993,9 +1107,9 @@ sealed partial class Launcher
                     if (own != null && mine != theirs)
                     {
                         // (sem assinatura é a primeira vez: o cartão global vale e a cópia antiga do GT2 vira backup)
-                        bool gt2Changed = handed != "" && mine != handed;    // o GT2 gravou depois da última entrega
-                        bool globalChanged = handed != "" && theirs != handed;  // GT1 ou a pasta escolhida gravaram
-                        if (shared == null || (gt2Changed && !globalChanged))
+                        bool sessionChanged = hasHandoff && mine != handed;
+                        bool globalChanged = hasHandoff && theirs != handed;
+                        if (shared == null || (sessionChanged && !globalChanged))
                         {
                             // progresso do GT2 que não tinha voltado: passa a ser o cartão global
                             if (shared != null) File.Copy(global, global + ".antes-gt2-" + stamp + ".bak", true);
@@ -1003,7 +1117,7 @@ sealed partial class Launcher
                             shared = own;
                             theirs = mine;
                         }
-                        else if (gt2Changed && globalChanged)
+                        else if (sessionChanged && globalChanged)
                         {
                             var answer = MessageBox.Show(this,
                                 "O cartão " + card + " foi alterado na sessão (" + folder + ") e também no cartão global.\n\n" +
@@ -1024,30 +1138,40 @@ sealed partial class Launcher
                         else if (!File.Exists(copy + ".antes-compartilhar.bak"))
                             File.Copy(copy, copy + ".antes-compartilhar.bak");  // primeira vez: o save antigo só do GT2
                     }
-                    if (shared == null) { if (File.Exists(handedFile)) File.Delete(handedFile); continue; }
-                    if (mine != theirs) WriteAtomic(copy, shared);
+                    if (shared != null && mine != theirs) WriteAtomic(copy, shared);
                     File.WriteAllText(handedFile, theirs);
                 }
                 else
                 {
                     if (own == null) continue;
-                    if (mine != theirs) WriteAtomic(global, own);
-                    File.WriteAllText(handedFile, mine);
+                    if (mine != theirs)
+                    {
+                        if (shared != null && (!hasHandoff || theirs != handed))
+                        {
+                            if (!hasHandoff || mine != handed)
+                            {
+                                if (!hasHandoff) File.WriteAllText(handedFile, "");
+                                pendingConflict = true;
+                                continue;
+                            }
+                        }
+                        else WriteAtomic(global, own);
+                    }
                     File.Delete(copy);
                     File.Delete(handedFile);
                 }
             }
-            return true;
+            return !pendingConflict;
         }
-        catch (IOException e) { return CardShareFailed(e.Message, beforeGame); }
-        catch (UnauthorizedAccessException e) { return CardShareFailed(e.Message, beforeGame); }
+        catch (IOException e) { return CardShareFailed(e.Message); }
+        catch (UnauthorizedAccessException e) { return CardShareFailed(e.Message); }
     }
 
-    bool CardShareFailed(string reason, bool beforeGame)
+    bool CardShareFailed(string reason)
     {
         status.Text = "Não foi possível compartilhar os Memory Cards com a sessão do jogo: " + reason;
         MessageBox.Show(this, status.Text, "Memory Card");
-        return !beforeGame;
+        return false;
     }
 
     bool SyncMemoryCards(bool beforeGame)
@@ -1265,7 +1389,7 @@ sealed partial class Launcher
         catch (EntryPointNotFoundException) { }
         if (tvGpu == null)
         {
-            string[] adapters = AdapterNames();
+            string[] adapters = recommendedAdapters ?? (recommendedAdapters = AdapterNames());
             tvGpu = adapters.FirstOrDefault(IsDedicatedGpu) ?? adapters.FirstOrDefault() ?? "Não informada";
         }
         tvMachineScreen = screen.DeviceName;
@@ -1299,25 +1423,13 @@ sealed partial class Launcher
         readonly Dictionary<string, Bitmap> stateCache = new Dictionary<string, Bitmap>();
         Bitmap backdrop;
         string backdropKey;
-        // a moldura de seleção desliza até a nova linha em ~0,1 s
-        float focusShown = -1;
-        readonly Timer motion = new Timer { Interval = 15 };
-
         public TvSettings(Launcher owner)
         {
             this.owner = owner;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
             BackColor = Ink;
-            motion.Tick += delegate {
-                float target = FocusTarget;
-                if (focusShown < 0 || Math.Abs(target - focusShown) < .75f) { focusShown = target; motion.Stop(); }
-                else focusShown += (target - focusShown) * .42f;
-                Invalidate();
-            };
         }
-
-        float FocusTarget { get { return focus < 0 ? 0 : focus * (rowH + gap); } }
 
         bool PerGame { get { return section == 3 || section == 5; } }
         // o jogo escolhido com LT/RT só vale em Moldura e Memory Card; nas seções globais vale o GT1
@@ -1377,9 +1489,9 @@ sealed partial class Launcher
             loginHover = -1;
             loginBusy = loginError = loginShowPassword = false;
             loginStatus = "";
-            var surface = new LoginSurface { AccessibleName = "Conectar ao RetroAchievements" };
-            loginUser = new TextBox { AccessibleName = "Usuário RetroAchievements", MaxLength = 100 };
-            loginPassword = new TextBox { AccessibleName = "Senha RetroAchievements", MaxLength = 256, UseSystemPasswordChar = true };
+            var surface = new LoginSurface { AccessibleName = Translate("Conectar ao RetroAchievements") };
+            loginUser = new TextBox { AccessibleName = Translate("Usuário"), MaxLength = 100 };
+            loginPassword = new TextBox { AccessibleName = Translate("Senha"), MaxLength = 256, UseSystemPasswordChar = true };
             foreach (var field in new[] { loginUser, loginPassword })
             {
                 var box = field;
@@ -1389,7 +1501,7 @@ sealed partial class Launcher
                 box.Font = F(16, FontStyle.Regular);
                 surface.Controls.Add(box);
                 box.HandleCreated += delegate {
-                    try { SendMessage(box.Handle, EM_SETCUEBANNER, IntPtr.Zero, box == loginUser ? "Seu usuário" : "Sua senha"); }
+                    try { SendMessage(box.Handle, EM_SETCUEBANNER, IntPtr.Zero, Translate(box == loginUser ? "Seu usuário" : "Sua senha")); }
                     catch (DllNotFoundException) { }
                     catch (EntryPointNotFoundException) { }
                 };
@@ -1475,7 +1587,7 @@ sealed partial class Launcher
             if (loginFocus == 5)
             {
                 try { System.Diagnostics.Process.Start("https://retroachievements.org/createaccount.php"); }
-                catch (Exception) { LoginReport("Não foi possível abrir o navegador. Acesse retroachievements.org.", true); }
+                catch (Exception) { LoginReport(Translate("Não foi possível abrir o navegador. Acesse retroachievements.org."), true); }
                 return;
             }
             if (loginBusy) return;
@@ -1533,7 +1645,7 @@ sealed partial class Launcher
             catch (Exception)
             {
                 try { System.Diagnostics.Process.Start("osk.exe"); }
-                catch (Exception) { LoginReport("Teclado virtual indisponível. Use o teclado do computador.", true); }
+                catch (Exception) { LoginReport(Translate("Teclado virtual indisponível. Use o teclado do computador."), true); }
             }
         }
 
@@ -1547,17 +1659,17 @@ sealed partial class Launcher
 
             var title = F(21, FontStyle.Regular, "@title");
             float titleHeight = title.GetHeight(g);
-            Draw(g, "Conectar ao RetroAchievements", title, Color.White, new RectangleF(m, y, w - 2 * m, titleHeight + 2), AlignLeft);
+            Draw(g, Translate("Conectar ao RetroAchievements"), title, Color.White, new RectangleF(m, y, w - 2 * m, titleHeight + 2), AlignLeft);
             y += titleHeight + 6 * s;
-            const string intro = "Entre com sua conta para acompanhar as conquistas do GT1 e do GT2. A senha vai direto para o " +
-                "RetroAchievements; o launcher guarda só o token de acesso, protegido pelo Windows.";
+            string intro = Translate("Entre com sua conta para acompanhar as conquistas do GT1 e do GT2. A senha vai direto para o " +
+                "RetroAchievements; o launcher guarda só o token de acesso, protegido pelo Windows.");
             var body = F(13.5f, FontStyle.Regular);
             float introHeight = TextHeight(g, intro, body, w - 2 * m);
             Draw(g, intro, body, Soft, new RectangleF(m, y, w - 2 * m, introHeight + 2), Wrap);
             y += introHeight + 16 * s;
 
-            string[] names = { "Usuário", "Senha" };
-            string[] hints = { "Nome da sua conta RetroAchievements", "Usada só para conectar; não fica salva" };
+            string[] names = { Translate("Usuário"), Translate("Senha") };
+            string[] hints = { Translate("Nome da sua conta RetroAchievements"), Translate("Usada só para conectar; não fica salva") };
             var help = F(12.5f, FontStyle.Regular, "@small");
             for (int i = 0; i < 2; i++)
             {
@@ -1606,12 +1718,13 @@ sealed partial class Launcher
                     : loginHover == 2 ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(9, 255, 255, 255));
                 if (focused) Outline(g, RectangleF.Inflate(r, -1 * s, -1 * s), 7 * s, Accent, 2 * s);
                 float room = Math.Max(10, r.Width - 22 * s - 200 * s);
-                var nameFont = Fit(g, "Mostrar senha", 16.5f, FontStyle.Regular, room, "@semi");
+                string showPassLabel = Translate("Mostrar senha");
+                var nameFont = Fit(g, showPassLabel, 16.5f, FontStyle.Regular, room, "@semi");
                 float nameHeight = nameFont.GetHeight(g), helpHeight = help.GetHeight(g);
                 float top = r.Y + (r.Height - nameHeight - helpHeight * 1.08f) / 2;
-                Draw(g, "Mostrar senha", nameFont, Color.White, new RectangleF(r.X + 22 * s, top, room, nameHeight + 2), AlignLeft);
-                Draw(g, "Exibe o que você digita no campo de senha", help, Soft, new RectangleF(r.X + 22 * s, top + nameHeight, room, helpHeight * 1.08f + 2), AlignLeft);
-                string shown = loginShowPassword ? "Ligado" : "Desligado";
+                Draw(g, showPassLabel, nameFont, Color.White, new RectangleF(r.X + 22 * s, top, room, nameHeight + 2), AlignLeft);
+                Draw(g, Translate("Exibe o que você digita no campo de senha"), help, Soft, new RectangleF(r.X + 22 * s, top + nameHeight, room, helpHeight * 1.08f + 2), AlignLeft);
+                string shown = Translate(loginShowPassword ? "Ligado" : "Desligado");
                 var pill = new RectangleF(r.Right - 12 * s - 48 * s, r.Y + r.Height / 2 - 11 * s, 42 * s, 22 * s);
                 Fill(g, pill, 11 * s, loginShowPassword ? Accent : Color.FromArgb(60, 255, 255, 255));
                 float knob = 16 * s;
@@ -1624,9 +1737,12 @@ sealed partial class Launcher
             y += 8 * s;
             float buttonHeight = Math.Max(40 * s, rowH * .78f);
             var buttonFont = F(17, FontStyle.Bold, "@bold");
-            string enter = loginBusy ? "Conectando…" : "Entrar";
-            var b1 = new RectangleF(m, y, Math.Max(TextWidth(g, "Conectando…", buttonFont) + 48 * s, 170 * s), buttonHeight);
-            var b2 = new RectangleF(b1.Right + 14 * s, y, Math.Max(TextWidth(g, "Cancelar", buttonFont) + 48 * s, 150 * s), buttonHeight);
+            string enterBusy = Translate("Conectando…");
+            string enterIdle = Translate("Entrar");
+            string cancelText = Translate("Cancelar");
+            string enter = loginBusy ? enterBusy : enterIdle;
+            var b1 = new RectangleF(m, y, Math.Max(Math.Max(TextWidth(g, enterBusy, buttonFont), TextWidth(g, enterIdle, buttonFont)) + 48 * s, 170 * s), buttonHeight);
+            var b2 = new RectangleF(b1.Right + 14 * s, y, Math.Max(TextWidth(g, cancelText, buttonFont) + 48 * s, 150 * s), buttonHeight);
             loginRows[3] = b1;
             loginRows[4] = b2;
             bool f2 = loginFocus == 3 && active, f3 = loginFocus == 4 && active;
@@ -1637,14 +1753,14 @@ sealed partial class Launcher
             Fill(g, b2, 7 * s, f3 ? Color.FromArgb(235, Mix(Ink, Accent, .32f))
                 : loginHover == 4 ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(12, 255, 255, 255));
             Outline(g, b2, 7 * s, f3 ? Accent : Color.FromArgb(70, 255, 255, 255), f3 ? 2 * s : 1 * s);
-            Draw(g, "Cancelar", buttonFont, Color.White, b2, AlignCenter);
+            Draw(g, cancelText, buttonFont, Color.White, b2, AlignCenter);
             y += buttonHeight + 14 * s;
 
             string status = loginStatus;
             Color statusColor = loginError ? ErrorText : Soft;
             if (status.Length == 0 && owner.padDevice != "Teclado e mouse")
             {
-                status = "No controle: A no campo abre o teclado virtual · A em Mostrar senha liga ou desliga · B volta";
+                status = Translate("No controle: A no campo abre o teclado virtual · A em Mostrar senha liga ou desliga · B volta");
                 statusColor = Color.FromArgb(150, Soft);
             }
             if (status.Length > 0)
@@ -1664,8 +1780,9 @@ sealed partial class Launcher
             if (f4) Outline(g, RectangleF.Inflate(link, -1 * s, -1 * s), 7 * s, Accent, 2 * s);
             var linkFont = F(15, FontStyle.Regular, "@semi");
             float half = (link.Width - 44 * s) / 2;
-            Draw(g, "Ainda não tem conta?", linkFont, Color.White, new RectangleF(link.X + 22 * s, link.Y, half, link.Height), AlignLeft);
-            Draw(g, "Criar em retroachievements.org  ›", Fit(g, "Criar em retroachievements.org  ›", 15.5f, FontStyle.Bold, half, "@bold"),
+            string createLink = Translate("Criar em retroachievements.org  ›");
+            Draw(g, Translate("Ainda não tem conta?"), linkFont, Color.White, new RectangleF(link.X + 22 * s, link.Y, half, link.Height), AlignLeft);
+            Draw(g, createLink, Fit(g, createLink, 15.5f, FontStyle.Bold, half, "@bold"),
                 f4 || loginHover == 5 ? Color.White : Soft, new RectangleF(link.Right - 22 * s - half, link.Y, half, link.Height), AlignRight);
         }
 
@@ -1701,6 +1818,7 @@ sealed partial class Launcher
             if (index == 5) { OpenAchievements(game); return; }
             if (index == 6) { OpenAbout(); return; }
             soloSection = -1;
+            owner.graphicsAdvanced = false;
             CloseLogin();
             section = Math.Max(0, Math.Min(TvSectionNames.Length - 1, index));
             if (section == 5) owner.FetchAchievements(game);
@@ -1715,7 +1833,6 @@ sealed partial class Launcher
             rowAreas.Clear();
             foreach (var image in stateCache.Values) if (image != null) image.Dispose();
             stateCache.Clear();
-            focusShown = -1;  // trocar de aba não anima
             if (reset || focus >= rows.Count || focus < 0 || !IsSelectable(rows[focus]))
             {
                 focus = -1;
@@ -1778,12 +1895,12 @@ sealed partial class Launcher
             if (section == 0)
             {
                 owner.ApplyProfile(RecommendedProfile());
-                owner.status.Text = "Perfil indicado para este PC aplicado.";
+                owner.status.Text = Translate("Perfil indicado para este PC aplicado.");
             }
             else if (section == 3)
             {
                 owner.TvSetBezel(game, DefaultBezelFor(game));
-                owner.status.Text = "Moldura Clássica restaurada.";
+                owner.status.Text = Translate("Moldura Clássica restaurada.");
             }
         }
 
@@ -2065,13 +2182,13 @@ sealed partial class Launcher
 
         static float TextWidth(Graphics g, string text, Font font)
         {
-            return TextRenderer.MeasureText(g, text ?? "", font, new Size(int.MaxValue, int.MaxValue),
+            return TextRenderer.MeasureText(g, Translate(text) ?? "", font, new Size(int.MaxValue, int.MaxValue),
                 TextBase | TextFormatFlags.SingleLine).Width + 1;
         }
 
         static float TextHeight(Graphics g, string text, Font font, float width)
         {
-            return TextRenderer.MeasureText(g, text ?? "", font, new Size(Math.Max(1, (int)width), int.MaxValue),
+            return TextRenderer.MeasureText(g, Translate(text) ?? "", font, new Size(Math.Max(1, (int)width), int.MaxValue),
                 TextBase | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl).Height;
         }
 
@@ -2087,7 +2204,7 @@ sealed partial class Launcher
 
         static void DrawAt(Graphics g, string text, Font font, Color color, float x, float y)
         {
-            TextRenderer.DrawText(g, text ?? "", font, new Point((int)Math.Round(x), (int)Math.Round(y)), Solid(color), TextBase | TextFormatFlags.SingleLine);
+            TextRenderer.DrawText(g, Translate(text) ?? "", font, new Point((int)Math.Round(x), (int)Math.Round(y)), Solid(color), TextBase | TextFormatFlags.SingleLine);
         }
 
         // fonte em pixels, com um mínimo legível
@@ -2181,7 +2298,7 @@ sealed partial class Launcher
                 else if (format == AlignRight) flags |= TextFormatFlags.Right;
             }
             var box = Rectangle.FromLTRB((int)Math.Round(r.Left), (int)Math.Round(r.Top), (int)Math.Round(r.Right), (int)Math.Round(r.Bottom));
-            TextRenderer.DrawText(g, text ?? "", font, box, Solid(color), flags);
+            TextRenderer.DrawText(g, Translate(text) ?? "", font, box, Solid(color), flags);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -2192,8 +2309,6 @@ sealed partial class Launcher
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            if (focusShown < 0) focusShown = FocusTarget;
-            else if (Math.Abs(focusShown - FocusTarget) > .75f && !motion.Enabled) motion.Start();
             PaintBackdrop(g);
             PaintHeader(g);
             PaintTabs(g);
@@ -2337,9 +2452,9 @@ sealed partial class Launcher
                     x += box.Width + 10 * s;
                 }
                 x += Glyph(g, ButtonName(PadGameNext), x, y + h / 2, .8f) + 16 * s;
-                x = Badge(g, game == 2 ? "SÓ GRAN TURISMO 2" : "SÓ GRAN TURISMO", x, y + h / 2, true);
+                x = Badge(g, Translate(game == 2 ? "SÓ GRAN TURISMO 2" : "SÓ GRAN TURISMO"), x, y + h / 2, true);
             }
-            else x = Badge(g, "OS DOIS JOGOS", x, y + h / 2, false);
+            else x = Badge(g, Translate("OS DOIS JOGOS"), x, y + h / 2, false);
 
             string note = "";
             Color noteColor = Soft;
@@ -2348,8 +2463,8 @@ sealed partial class Launcher
                 note = owner.status.Text;
                 noteColor = Color.FromArgb(225, 232, 243);
             }
-            else if (section == 0 && !wide)
-                note = "Indicado para este PC: " + TvProfileNames[RecommendedProfile()];
+            else if (section == 0)
+                note = owner.GraphicsSummary();
             if (note != "")
             {
                 float left = x + 24 * s;
@@ -2390,14 +2505,6 @@ sealed partial class Launcher
                 bool enabled = row.Enabled();
                 bool focused = i == focus && Focused;
                 bool focusedSoft = i == focus && !Focused;
-                if (i == focus && focusShown >= 0 && Math.Abs(focusShown - FocusTarget) > .75f)
-                {
-                    // durante a transição a moldura é desenhada antes, na posição intermediária
-                    var moving = new RectangleF(r.X, (float)Math.Round(listArea.Y + focusShown - scroll), r.Width, rowH);
-                    Fill(g, moving, 7 * s, Color.FromArgb(235, Mix(Ink, Accent, .32f)));
-                    Outline(g, RectangleF.Inflate(moving, -1 * s, -1 * s), 7 * s, Accent, 2 * s);
-                    focused = focusedSoft = false;
-                }
                 Color back = row.Info ? Color.FromArgb(5, 255, 255, 255)
                     : focused ? Color.FromArgb(235, Mix(Ink, Accent, .32f))
                     : focusedSoft ? Color.FromArgb(160, Mix(Ink, Accent, .2f))
@@ -2406,6 +2513,32 @@ sealed partial class Launcher
                 if (focused) Outline(g, RectangleF.Inflate(r, -1 * s, -1 * s), 7 * s, Accent, 2 * s);
 
                 Color text = enabled ? Color.White : Color.FromArgb(132, 255, 255, 255);
+                if (row.Group)
+                {
+                    var heading = F(15f, FontStyle.Bold, "@bold");
+                    Draw(g, row.Title, heading, Accent,
+                        new RectangleF(r.X + 16 * s, r.Y, r.Width - 32 * s, r.Height), AlignLeft);
+                    continue;
+                }
+                if (row.Regions != null)
+                {
+                    float inset = 16 * s;
+                    float width = (r.Width - 2 * inset) / 10;
+                    string[] cells = { row.Title, row.Regions[0], row.Regions[1] };
+                    float x = r.X + inset;
+                    for (int column = 0; column < cells.Length; column++)
+                    {
+                        float cellWidth = (column == 0 ? 4 : 3) * width;
+                        var cell = new RectangleF(x, r.Y, Math.Max(1, cellWidth - 8 * s), r.Height);
+                        Color ink = i == 0 && column > 0
+                            ? (column == 1 ? Color.FromArgb(119, 179, 255) : Color.FromArgb(255, 138, 152))
+                            : text;
+                        var font = Fit(g, cells[column], i == 0 ? 13.5f : 16f, FontStyle.Bold, cell.Width, "@bold");
+                        Draw(g, cells[column], font, ink, cell, AlignLeft);
+                        x += cellWidth;
+                    }
+                    continue;
+                }
                 RectangleF valueArea = ValueArea(i, r);
                 string helpText = row.Help();
                 float badgeSpace = row.BadgeKey == null ? 0 : Math.Min(42 * s, r.Height - 6 * s) + 8 * s;
@@ -2887,7 +3020,6 @@ sealed partial class Launcher
                 foreach (var image in bezelCache.Values) image.Dispose();
                 foreach (var image in stateCache.Values) if (image != null) image.Dispose();
                 foreach (var image in logoCache.Values) image.Dispose();
-                motion.Dispose();
                 if (backdrop != null) backdrop.Dispose();
             }
             base.Dispose(disposing);

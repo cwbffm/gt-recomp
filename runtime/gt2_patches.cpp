@@ -13,6 +13,8 @@
 
 namespace psx {
 
+bool gt2_draw_distance = false;
+static uint32_t distance_guard = 0, distance_branch = 0;
 bool gt2_kmh = false;    // --kmh on a GT2 disc
 bool gt2_sixty = false;  // --gt60-rev1 on a GT2 disc
 static bool simulation_disc = false;
@@ -53,8 +55,16 @@ static void run_codes(const char* const* list) {
     }
 }
 
-void gt2_patches_start() {
-    simulation_disc = disc_boot_name() == "SCUS_944.88";
+void gt2_patches_start(const std::string& serial) {
+    simulation_disc = serial == "SCUS_944.88";
+    // Silent: use the replay draw distance for races (Arcade 1.1, Simulation 1.2, PAL).
+    if (serial == "SCES_023.80" || serial == "SCES_123.80") {
+        distance_guard = 0x8003EC50;
+        distance_branch = 0x8002041C;
+    } else if (serial == "SCUS_944.55" || simulation_disc) {
+        distance_guard = simulation_disc ? 0x8003EC74 : 0x8003EC6C;
+        distance_branch = 0x80020420;
+    }
     if (gt2_kmh || gt2_sixty)
         LOGI("GT2 %s: %s%s%s", simulation_disc ? "Simulation" : "Arcade", gt2_kmh ? "km/h" : "",
              gt2_kmh && gt2_sixty ? ", " : "", gt2_sixty ? "60 fps races" : "");
@@ -63,6 +73,12 @@ void gt2_patches_start() {
 // once per field (hw.cpp)
 void gt2_patches_vblank() {
     if (!gt2_boot) return;
+    if (gt2_draw_distance && distance_branch && rd32(distance_guard) == 0x02602021 &&
+        rd32(distance_branch) == 0x14400004u) {
+        wr16(distance_branch, pal_disc ? 0x810C : 0x810D);
+        wr16(distance_branch + 2, 0x0800);
+        LOGI("GT2: replay draw distance applied to race overlay (%s)", pal_disc ? "PAL" : "NTSC-U");
+    }
     if (gt2_kmh) run_codes(simulation_disc ? gt2_simulation_kmh : gt2_arcade_kmh);
     if (gt2_sixty && gt60_enabled) run_codes(simulation_disc ? gt2_simulation_fps : gt2_arcade_fps);
 }

@@ -2,40 +2,19 @@
 
 Estrutura do repositório, launcher Windows e compilação local em [docs/estrutura.md](docs/estrutura.md).
 
-A static recompilation of **Gran Turismo** (PlayStation, USA, SCUS-94194, v1.1) for Windows.
-The game's original MIPS R3000A machine code is translated to C at build time and linked with
-a runtime that emulates the PS1 hardware underneath it, so the game runs as a native program
-rather than in an emulator.
+**GT Recomp** reúne Gran Turismo e os discos Arcade e Simulação do Gran Turismo 2 em
+um launcher Windows e um motor compartilhado. O projeto deriva de Gran Turismo Static Recomp
+e reutiliza a base de [CTR Static Recomp](https://github.com/LorenzoAlfaro/CTRStaticRecomp).
+O código MIPS do GT1 americano é traduzido durante a compilação e executado junto ao
+interpretador e à implementação do hardware do PlayStation. O GT2 usa o interpretador por
+padrão, com recompilação experimental de rotinas no motor padrão x64 americano.
 
-![High Speed Ring at 4x internal resolution in 16:9](docs/images/hd_widescreen.jpg)
-*High Speed Ring at 4x internal resolution with sub-pixel vertices and the 16:9 mode.*
+O repositório não inclui imagens dos jogos nem os dados extraídos. Consulte a
+[lista de discos e formatos compatíveis](packaging/windows/README.md) e o
+[guia do launcher](docs/launcher-windows.md). O launcher Windows tem builds para x86 e x64.
+O porte do launcher para Linux e macOS permanece em planejamento.
 
-**No game code or data is included.** You need your own disc image: the build extracts the
-code from it, and the game reads its data from it at run time.
-
-This is not a decompilation and does not use decompiled source. It reuses the recompiler and
-runtime of [CTR Static Recomp](https://github.com/LorenzoAlfaro/CTRStaticRecomp) (Crash Team
-Racing). [`docs/RECOMP_LESSONS.md`](docs/RECOMP_LESSONS.md) records the problems hit while
-building both, for anyone writing a recompiler.
-
-## Status
-
-* Boots through the intro movie, title screen and menus and plays races at full speed with
-  music and sound effects. Tested so far: the intro, an Arcade Mode single race at High Speed
-  Ring, and in Simulation Mode the GT World map, My Home, the License center and the B-1
-  license test (including its result screen and retry). Buying cars, championships, the ending
-  (`GTEND.EXE`), replays, two-player battle and memory card saves (`memcard1.mcd`) have not
-  been tested yet.
-* FMV playback (MDEC) is implemented.
-* 4x internal resolution with sub-pixel vertices (no wobble) by default, optional 16:9 or
-  full-window widescreen, save states, keyboard and controller support (see below).
-* Not implemented: the analog-pad protocol (analog sticks are mapped to the D-pad), more than
-  one controller port.
-* Windows x64, and Android through
-  [GTStaticRecompAndroid](https://github.com/LorenzoAlfaro/GTStaticRecompAndroid), which builds
-  this runtime for phones (tested on a Pixel 7a: full speed at 2x, filling the screen) and the
-  Android emulator. `runtime/jmp.c` has the per-architecture assembly (Win64, x86-64 System V,
-  AArch64, ARMv7); everything else is portable C/C++ with SDL2.
+As seções técnicas abaixo descrevem principalmente a implementação original do GT1.
 
 ## Layout
 
@@ -80,17 +59,10 @@ building both, for anyone writing a recompiler.
 
 ## Building
 
-Requires Python 3. The Windows build script uses the adjacent tool-python, llvm-mingw and SDL directories.
-
-```
-.\build.ps1 -Disc "D:\path\Gran Turismo (USA).cue"
-.\gt.exe
-```
-
-Run `build.ps1` from PowerShell 7 (`pwsh`). The disc path is remembered in `gt_disc.txt`; the
-log is written to `gt.log`. This project targets Gran Turismo USA Rev 1 (SCUS-94194). At startup each
-executable on the disc is checked against the one that was recompiled, so a build only runs
-with the disc it was built from.
+A compilação no Windows requer Python 3, ferramentas em `local/toolchain` e os dados
+locais extraídos em `data`. A partir da raiz, compile o motor com `build.ps1` e a
+interface com `launcher/windows/compilar-launcher.ps1 -BuildOnly`. Consulte
+[docs/estrutura.md](docs/estrutura.md) para variantes x86 e RetroAchievements.
 
 ## Controls
 

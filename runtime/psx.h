@@ -18,6 +18,13 @@ constexpr int64_t CPU_HZ = 33868800;
 constexpr double CYCLES_PER_LINE_F = 3413.0 * CPU_HZ / 53693175.0;
 constexpr int LINES_PER_FRAME = 263;
 constexpr int VBLANK_START_LINE = 240;
+extern bool pal_disc;
+int pal_disc_code(const std::string& boot);
+inline double cycles_per_video_line() {
+    return pal_disc ? 3406.0 * CPU_HZ / 53203425.0 : CYCLES_PER_LINE_F;
+}
+inline int video_lines_per_frame() { return pal_disc ? 314 : LINES_PER_FRAME; }
+inline int video_vblank_start() { return pal_disc ? 288 : VBLANK_START_LINE; }
 
 // ---- logging -----------------------------------------------------------------
 enum LogLevel { LOG_ERROR, LOG_WARN, LOG_INFO, LOG_DEBUG };
@@ -158,11 +165,14 @@ void mdec_dma_out(uint32_t* dst, int words);
 
 // ---- BIOS (HLE) ----------------------------------------------------------------------
 void bios_init();
+void bios_card_vblank();
 void bios_boot(CPU* c);
-extern bool gt2_boot;       // the disc is Gran Turismo 2 (Arcade or Simulation): interpreter, no GT1 hooks
+extern bool gt2_boot;       // the disc is Gran Turismo 2 (Arcade or Simulation)
+int identify_disc(const std::string& path);
 std::string disc_boot_name();  // BOOT executable named in the disc's SYSTEM.CNF
+extern bool gt2_draw_distance;
 extern bool gt2_kmh, gt2_sixty;  // gt2_patches.cpp: km/h and 60 fps races on the GT2 discs
-void gt2_patches_start();
+void gt2_patches_start(const std::string& serial);
 void gt2_patches_vblank();
 void gt2_sixty_off();
 bool disc_is_recompiled();  // the disc's boot executable is the recompiled one (GT1)

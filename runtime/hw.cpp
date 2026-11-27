@@ -108,11 +108,11 @@ static int64_t frame_start_cycle = 0;
 static int64_t frames = 0;
 static bool in_vblank = false;
 
-int64_t hblank_count(int64_t cycles) { return (int64_t)((double)cycles / CYCLES_PER_LINE_F); }
+int64_t hblank_count(int64_t cycles) { return (int64_t)((double)cycles / cycles_per_video_line()); }
 int64_t frame_count() { return frames; }
 
 static int64_t line_cycle(int64_t frame_base, int line) {
-    return frame_base + (int64_t)(line * CYCLES_PER_LINE_F);
+    return frame_base + (int64_t)(line * cycles_per_video_line());
 }
 
 FILE* g_hash_log = nullptr;   // --hash-log: per-frame RAM hash (lockstep debugging)
@@ -205,6 +205,7 @@ static void ev_vblank(int64_t t) {
     frames++;
     apply_gt60_rev1();
     gt2_patches_vblank();
+    bios_card_vblank();
     apply_simulation_cheats_rev1();
     // GTOS USA v1.1, single race / time trial manufacturer list.
     // Check the neighboring table pointer and surrounding bytes before writing its count.
@@ -228,13 +229,13 @@ static void ev_vblank(int64_t t) {
     // stack holds no heap pointers (state.cpp); the frontend runs after it with fresh locals
     state_point();
     frontend_vblank();
-    schedule(EV_VBLANK_END, line_cycle(frame_start_cycle, LINES_PER_FRAME));
+    schedule(EV_VBLANK_END, line_cycle(frame_start_cycle, video_lines_per_frame()));
 }
 static void ev_vblank_end(int64_t t) {
     in_vblank = false;
     gpu_vblank(false);
     frame_start_cycle = t;
-    schedule(EV_VBLANK, line_cycle(frame_start_cycle, VBLANK_START_LINE));
+    schedule(EV_VBLANK, line_cycle(frame_start_cycle, video_vblank_start()));
 }
 
 // ---------------------------------------------------------------------------------
@@ -265,7 +266,7 @@ static int64_t source_ticks(int src, int64_t cycles) {
 }
 static int64_t ticks_to_cycles(int src, int64_t ticks) {
     switch (src) {
-    case 1: return (int64_t)(ticks * CYCLES_PER_LINE_F) + 1;
+    case 1: return (int64_t)(ticks * cycles_per_video_line()) + 1;
     case 2: return ticks * 8;
     case 3: return ticks * 8 * 7 / 11 + 1;
     default: return ticks;
@@ -617,7 +618,7 @@ void hw_init() {
     register_event(EV_TIMER2, ev_timer2);
     for (auto& t : timers) t.mode = 0x400;
     frame_start_cycle = 0;
-    schedule(EV_VBLANK, line_cycle(0, VBLANK_START_LINE));
+    schedule(EV_VBLANK, line_cycle(0, video_vblank_start()));
 }
 
 // ---------------------------------------------------------------------------------

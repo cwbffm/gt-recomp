@@ -74,6 +74,7 @@ static int renderer_request = 0;
 static std::string gpu_start_failure;
 static bool started_with_gpu = false;
 static bool integer_scale = false;
+static bool external_capture = false;
 static bool start_fullscreen = false;  // --fullscreen: own borderless fullscreen window (driver frame generation, HDR)
 // In its own fullscreen window the runtime draws what the launcher draws around the embedded game:
 // the side bezel (a BMP the launcher renders at the monitor size) and the FPS counter.
@@ -203,6 +204,7 @@ static bool fast_forward = false;
 static bool paused = false;
 // the launcher's session menu is open: the controller drives the menu instead of the game
 static bool launcher_menu = false;
+static bool menu_return_blocked = false;
 // Select/Back that closed the menu: Select + Start is ignored briefly so the menu does not reopen
 static Uint32 menu_back_at = 0;
 static uint64_t exit_after_frames = 0;
@@ -218,11 +220,13 @@ static int user_scale = 4;
 // Picture shape: 0 = 4:3 (original), 1 = 16:9, 2 = fill (the window's or phone screen's own
 // aspect). Wider shapes render a wider field of view (runtime/gte.cpp); the HUD stretches.
 static int aspect_mode = 0;
+static int next_aspect_mode() { return (aspect_mode + 1) % (gt2_boot ? 4 : 3); }
 static double forced_aspect = 0;  // --aspect W:H (testing phone shapes on a PC)
-static const char* const aspect_names[3] = {"4:3", "16:9", "fill"};
+static const char* const aspect_names[] = {"4:3", "16:9", "fill", "21:9"};
 static double target_aspect(int ww, int wh) {
     if (forced_aspect > 0) return forced_aspect;
     if (aspect_mode == 1) return 16.0 / 9.0;
+    if (aspect_mode == 3) return 21.0 / 9.0;
     if (aspect_mode == 2 && ww > 0 && wh > 0) return std::max(4.0 / 3.0, (double)ww / wh);
     return 4.0 / 3.0;
 }
@@ -368,7 +372,7 @@ static void load_settings() {
     while (fgets(line, sizeof line, f)) {
         int v;
         if (sscanf(line, "widescreen=%d", &v) == 1) aspect_mode = v ? 1 : 0;  // older gt.cfg
-        if (sscanf(line, "aspect=%d", &v) == 1 && v >= 0 && v <= 2) aspect_mode = v;
+        if (sscanf(line, "aspect=%d", &v) == 1 && v >= 0 && v <= 3) aspect_mode = v;
         if (sscanf(line, "scale=%d", &v) == 1) user_scale = v;
         if (sscanf(line, "pgxp=%d", &v) == 1) g_pgxp = v != 0;
         if (sscanf(line, "dither=%d", &v) == 1) gpu_set_dither(v != 0);
@@ -393,6 +397,22 @@ static void update_pad() {
     uint16_t buttons[2] = {0xFFFF, 0xFFFF};
     int port = 0;
     auto press = [&](int bit) { buttons[port] &= ~(1u << bit); };
+    if (menu_return_blocked && !launcher_menu) {
+        bool held = false;
+        for (auto* pad : gamepads)
+            held |= SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK) ||
+                    SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START) ||
+                    SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_A) ||
+                    SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B);
+        for (auto* pad : joysticks) {
+            const int count = SDL_JoystickNumButtons(pad);
+            held |= (count > 0 && SDL_JoystickGetButton(pad, 0)) ||
+                    (count > 1 && SDL_JoystickGetButton(pad, 1)) ||
+                    (count > 8 && SDL_JoystickGetButton(pad, 8)) ||
+                    (count > 9 && SDL_JoystickGetButton(pad, 9));
+        }
+        menu_return_blocked = held;
+    }
     // keyboard
     if (k[SDL_SCANCODE_SPACE]) press(0);
     if (k[SDL_SCANCODE_RETURN]) press(3);
@@ -411,7 +431,7 @@ static void update_pad() {
     if (k[SDL_SCANCODE_LEFTBRACKET]) press(1);
     if (k[SDL_SCANCODE_RIGHTBRACKET]) press(2);
     for (SDL_GameController* gamepad : gamepads) {
-        if (launcher_menu) break;  // the pad is driving the launcher's menu
+        if (launcher_menu || menu_return_blocked) break;
         port = player_port(SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gamepad)));
         if (port < 0) continue;
         auto btn = [&](SDL_GameControllerButton sb, int bit) { if (SDL_GameControllerGetButton(gamepad, sb)) press(bit); };
@@ -437,7 +457,7 @@ static void update_pad() {
         if (ly > 12000) press(6);
     }
     for (SDL_Joystick* joystick : joysticks) {
-        if (launcher_menu) break;  // the pad is driving the launcher's menu
+        if (launcher_menu || menu_return_blocked) break;
         port = player_port(SDL_JoystickInstanceID(joystick));
         if (port < 0) continue;
         // generic layout: 0 X/Cross, 1 Circle, 2 Square, 3 Triangle, 4 L1, 5 R1, 6 L2, 7 R2, 8 Select, 9 Start
@@ -538,7 +558,7 @@ static void SDLCALL launcher_command(void*, void*, unsigned int message, Uint64 
     case 4: state_request_load(state_slot); paused = false; break;
     case 5: state_slot = state_slot >= 9 ? 1 : state_slot + 1; break;
     case 6: user_scale = user_scale >= kMaxUserScale ? 1 : user_scale * 2; break;
-    case 7: aspect_mode = (aspect_mode + 1) % 3; forced_aspect = 0; break;
+    case 7: aspect_mode = next_aspect_mode(); forced_aspect = 0; break;
     case 8: g_pgxp = !g_pgxp; break;
     case 9: gpu_set_dither(!gpu_dither()); break;
     case 10: scanlines = !scanlines; break;
@@ -556,7 +576,11 @@ static void SDLCALL launcher_command(void*, void*, unsigned int message, Uint64 
     case 15: crop_overscan = !crop_overscan; break;
     case 16: if (g_data_dir == "practice") simulation_credits_enabled = value != 0; break;
     case 17: if (g_data_dir == "practice") arcade_manufacturers_enabled = value != 0; break;
-    case 18: launcher_menu = value != 0; LOGI("launcher: menu %s", launcher_menu ? "open" : "closed"); break;
+    case 18:
+        if (launcher_menu && value == 0) menu_return_blocked = true;
+        launcher_menu = value != 0;
+        LOGI("launcher: menu %s", launcher_menu ? "open" : "closed");
+        break;
     // the launcher's settings over a running game: pause, and the state the game resumes from
     // when it is opened again with the new settings (slot 99, kept out of the launcher's list)
     case 19: state_request_save(99); paused = false; LOGI("launcher: saving the state to resume from"); break;
@@ -752,11 +776,14 @@ void frontend_poll_input() {
             const HWND root = GetAncestor(launcher_host, GA_ROOT);
             if (e.type == SDL_JOYBUTTONDOWN) {
                 const int b = e.jbutton.button;
-                if (!launcher_menu) {
+                if (!launcher_menu && !menu_return_blocked) {
                     if ((b == 8 || b == 9) && SDL_JoystickGetButton(generic, 8) && SDL_JoystickGetButton(generic, 9) &&
-                        SDL_GetTicks() - menu_back_at > 600)
+                        SDL_GetTicks() - menu_back_at > 600) {
+                        menu_return_blocked = true;
                         PostMessageW(root, WM_APP + 25, 0, 0);
-                } else if (b == 0) PostMessageW(root, WM_APP + 26, 3, 0);
+                    }
+                } else if (!launcher_menu) break;
+                else if (b == 0) PostMessageW(root, WM_APP + 26, 3, 0);
                 else if (b == 1 || b == 8 || b == 9) {  // 2nd button, Select, Start
                     PostMessageW(root, WM_APP + 26, 4, 0);
                     menu_back_at = SDL_GetTicks();
@@ -804,12 +831,13 @@ void frontend_poll_input() {
                 break;
             }
 #endif
-            // L3 cycles the presentation: native 4:3, 16:9, then fill.
+            if (menu_return_blocked) break;
+            // L3 cycles the presentation modes.
             if (e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK) {
                 forced_aspect = 0;
-                aspect_mode = (aspect_mode + 1) % 3;
+                aspect_mode = next_aspect_mode();
                 save_settings();
-            } else if ((start_fullscreen || launcher_host_set()) &&
+            } else if ((start_fullscreen || external_capture || launcher_host_set()) &&
                        (e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK || e.cbutton.button == SDL_CONTROLLER_BUTTON_START)) {
                 // Select + Start together: inside the launcher they act like Esc (leave fullscreen or open
                 // the session menu); in a standalone fullscreen game they return to the launcher
@@ -818,6 +846,7 @@ void frontend_poll_input() {
                     SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START) && SDL_GetTicks() - menu_back_at > 600) {
 #ifdef _WIN32
                     if (launcher_host) {  // open the launcher's session menu
+                        menu_return_blocked = true;
                         PostMessageW(GetAncestor(launcher_host, GA_ROOT), WM_APP + 25, 0, 0);
                         break;
                     }
@@ -828,7 +857,7 @@ void frontend_poll_input() {
             }
             break;
         case SDL_KEYDOWN:
-            if (start_fullscreen && !launcher_host_set() && !e.key.repeat && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
+            if ((start_fullscreen || external_capture) && !launcher_host_set() && !e.key.repeat && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) {
                 LOGI("Esc: returning to the launcher");
                 g_quit = true;
                 break;
@@ -853,7 +882,7 @@ void frontend_poll_input() {
             }
             if (e.key.keysym.scancode == SDL_SCANCODE_F9) {
                 forced_aspect = 0;
-                aspect_mode = (aspect_mode + 1) % 3;
+                aspect_mode = next_aspect_mode();
                 save_settings();
             }
             if (e.key.keysym.scancode == SDL_SCANCODE_F5) state_request_save(state_slot);
@@ -1098,7 +1127,7 @@ void frontend_vblank() {
         recover_video_device(strstr(reset_test, "cpu") != nullptr);
     }
     if (load_at_frame && frame_counter == load_at_frame) state_request_load(load_at_slot);
-    static double p_last = 0, p_sync = 0, p_conv = 0, p_present = 0;
+    static double p_last = 0, p_sync = 0, p_conv = 0, p_present = 0, p_pacing = 0;
     double t0 = now_seconds();
     gpu_sync();
     gpu_hw_release();
@@ -1319,6 +1348,8 @@ void frontend_vblank() {
             g_prof_max_frame = 0;
             g_prof_min_queue = kNoAudioQueueSample;
             double total = t3 - p_last;
+            if (!warmup) LOGI("profile: frame pacing %.2f ms/frame, other work %.2f ms/frame",
+                 p_pacing * 1000 / 300, (total - p_sync - p_conv - p_present - p_pacing) * 1000 / 300);
             if (!warmup) LOGI("profile: %.2f ms/frame: emu %.2f, gpu wait %.2f, convert %.2f, present %.2f, stalls %.1f/frame (tex %llu upload %llu download %llu)",
                  total * 1000 / 300, (total - p_sync - p_conv - p_present) * 1000 / 300, p_sync * 1000 / 300,
                  p_conv * 1000 / 300, p_present * 1000 / 300, g_gpu_stalls / 300.0, (unsigned long long)g_gpu_stall_why[1],
@@ -1336,7 +1367,7 @@ void frontend_vblank() {
                      (now[0] - last[0]) / 300.0, (now[1] - last[1]) / 300.0, (now[2] - last[2]) / 300.0, (now[3] - last[3]) / 300.0);
                 memcpy(last, now, sizeof last);
             }
-            p_last = t3; p_sync = p_conv = p_present = 0; g_gpu_stalls = 0;
+            p_last = t3; p_sync = p_conv = p_present = p_pacing = 0; g_gpu_stalls = 0;
         }
     }
     if (shot_frame && frame_counter == shot_frame) save_screenshot(shot_path);
@@ -1362,14 +1393,17 @@ void frontend_vblank() {
         if (paused) SDL_Delay(16);
     } while (paused);
 
-    const double period = LINES_PER_FRAME * CYCLES_PER_LINE_F / CPU_HZ;
+    const double period = video_lines_per_frame() * cycles_per_video_line() / CPU_HZ;
+    const double refresh_ratio = pal_disc ? 1.0 / (60.0 * period) : 1.0;
     double t = now_seconds();
     if (next_frame_time == 0 || t - next_frame_time > 0.25) next_frame_time = t;
     next_frame_time += period;
     if (!fast_forward && !overlay_turbo) {
-        double wait = next_frame_time - now_seconds();
+        const double pace_start = now_seconds();
+        double wait = next_frame_time - pace_start;
         if (wait > 0.002) std::this_thread::sleep_for(std::chrono::duration<double>(wait - 0.001));
         while (now_seconds() < next_frame_time) {}
+        if (profile && wait > 0) p_pacing += now_seconds() - pace_start;
     }
 
     static double fps_t = 0;
@@ -1385,12 +1419,12 @@ void frontend_vblank() {
         // 8x draws 64 times the native pixel count on the CPU. If this computer cannot keep the
         // game at full speed with it, step down to 4x instead of letting the race slow down.
         static int slow_seconds = 0;
-        if (!gpu_hw_active() && user_scale >= 8 && gpu_scale() >= 8 && !fast_forward && !overlay_turbo && !paused && fps < 52) {
+        if (!gpu_hw_active() && user_scale >= 8 && gpu_scale() >= 8 && !fast_forward && !overlay_turbo && !paused && fps < 52 * refresh_ratio) {
             if (++slow_seconds >= 2) {
                 slow_seconds = 0;
                 // far below full speed (under 40 fps): SMAA and bloom alone will not save 8x, so
                 // go straight to 4x instead of stuttering through one more step
-                if (perf_step == 0 && (aa_smaa || bloom_level) && fps >= 40) {
+                if (perf_step == 0 && (aa_smaa || bloom_level) && fps >= 40 * refresh_ratio) {
                     LOGW("8x is too slow on this computer (%.0f fps): turning off SMAA and light bloom at 8x", fps);
                     aa_smaa = false;
                     bloom_level = 0;
@@ -1410,7 +1444,7 @@ void frontend_vblank() {
         // down (8, 6, 4, 3, 2). Boot and 60 fps races (which have their own check) are left out.
         static int gpu_slow_seconds = 0;
         const bool race60 = gt60_enabled && gpu_display().h <= VBLANK_START_LINE + 16;
-        if (gpu_hw_active() && frame_counter > 1200 && !race60 && !fast_forward && !overlay_turbo && !paused && fps < 50) {
+        if (gpu_hw_active() && frame_counter > 1200 && !race60 && !fast_forward && !overlay_turbo && !paused && fps < 50 * refresh_ratio) {
             if (++gpu_slow_seconds >= 4) {
                 gpu_slow_seconds = 0;
                 GpuPerf p = gpu_perf_load();
@@ -1438,7 +1472,7 @@ void frontend_vblank() {
         // races at 60 fps draw twice as many pictures: if this computer cannot keep up, back to 30
         static int slow_race_seconds = 0;
         if (gt60_enabled && frame_counter > 1200 && gpu_display().h <= VBLANK_START_LINE + 16 &&
-            !fast_forward && !overlay_turbo && !paused && fps < 52) {
+            !fast_forward && !overlay_turbo && !paused && fps < 52 * refresh_ratio) {
             if (++slow_race_seconds >= 3) {
                 LOGW("60 fps races are too slow on this computer (%.0f fps): back to 30 fps", fps);
                 gt60_off();
@@ -1451,7 +1485,7 @@ void frontend_vblank() {
         const DisplayInfo shown = gpu_display();
         // (the first 20 seconds are left out: the boot logos and the first loads run slow anyway)
         if (hd_menus && !hd_menus_slow && frame_counter > 1200 && shown.h > VBLANK_START_LINE + 16 &&
-            gpu_scale() > std::max(1, user_scale / 2) && !fast_forward && !overlay_turbo && !paused && fps < 52) {
+            gpu_scale() > std::max(1, user_scale / 2) && !fast_forward && !overlay_turbo && !paused && fps < 52 * refresh_ratio) {
             if (++slow_menu_seconds >= 3) {
                 LOGW("full-resolution menus are too slow on this computer (%.0f fps): back to %dx", fps, std::max(1, user_scale / 2));
                 hd_menus_slow = true;
@@ -1463,7 +1497,7 @@ void frontend_vblank() {
     char title[512];
     const char* msg = state_message();
     snprintf(title, sizeof title, "Gran Turismo (static recomp) - %.1f fps - %s - %dx%s - slot %d%s%s%s%s%s%s",
-             fps, aspect_mode == 0 ? "4:3" : aspect_mode == 1 ? "16:9" : "fill",
+             fps, aspect_names[aspect_mode],
              gpu_scale(), g_pgxp ? " PGXP" : "", state_slot,
              output_filter == OutputFilter::Fsr ? " - FSR" : output_filter == OutputFilter::Crt ? " - CRT" :
              output_filter == OutputFilter::Cas ? " - CAS" : output_filter == OutputFilter::Sharp ? " - Sharp" : output_filter == OutputFilter::Adaptive ? " - Adaptive"
@@ -1585,6 +1619,7 @@ static std::string find_disc(int argc, char** argv) {
 using namespace psx;
 
 int main(int argc, char** argv) {
+    if (argc == 3 && !strcmp(argv[1], "--identify-disc")) return identify_disc(argv[2]);
 #ifdef _WIN32
     // GUI build: no console, so keep the log in a file next to the game
     if (_fileno(stderr) < 0) freopen("gt.log", "w", stderr);
@@ -1634,6 +1669,7 @@ int main(int argc, char** argv) {
             launcher_host = reinterpret_cast<HWND>(static_cast<uintptr_t>(strtoull(argv[++i], nullptr, 10)));
 #endif
         else if (!strcmp(argv[i], "--kmh")) g_hooks_on = 1;
+        else if (!strcmp(argv[i], "--gt2-draw-distance")) gt2_draw_distance = true;
         else if (!strcmp(argv[i], "--gt60-rev1")) gt60_enabled = 1;
         else if (!strcmp(argv[i], "--arcade-timescale")) arcade_timescale_enabled = 1;
         else if (!strcmp(argv[i], "--arcade-manufacturers")) arcade_manufacturers_enabled = true;
@@ -1687,8 +1723,12 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--aspect") && i + 1 < argc) {
             std::string a = argv[++i];
             int w = 0, h = 0;
-            for (int k = 0; k < 3; k++) if (a == aspect_names[k]) aspect_mode = k;
-            if (sscanf(a.c_str(), "%d:%d", &w, &h) == 2 && w > 0 && h > 0) forced_aspect = (double)w / h;
+            forced_aspect = 0;
+            bool known = false;
+            for (int k = 0; k < 4; k++) {
+                if (a == aspect_names[k]) { aspect_mode = k; known = true; break; }
+            }
+            if (!known && sscanf(a.c_str(), "%d:%d", &w, &h) == 2 && w > 0 && h > 0) forced_aspect = (double)w / h;
         }
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) user_scale = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--pgxp")) g_pgxp = true;
@@ -1706,6 +1746,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--profile")) profile = true;
         else if (!strcmp(argv[i], "--display") && i + 1 < argc) display_index = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fullscreen")) start_fullscreen = true;
+        else if (!strcmp(argv[i], "--external-capture")) external_capture = true;
+        else if (!strcmp(argv[i], "--initial-volume") && i + 1 < argc)
+            audio_volume = std::clamp(atoi(argv[++i]), 0, 100);
         else if (!strcmp(argv[i], "--bezel") && i + 1 < argc) bezel_path = argv[++i];
         else if (!strcmp(argv[i], "--fps-overlay") && i + 1 < argc) fps_corner = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fps-font") && i + 1 < argc) fps_font_path = argv[++i];
@@ -1752,6 +1795,20 @@ int main(int argc, char** argv) {
     if (!cd_open(disc)) {
         fprintf(stderr, "cannot open disc image %s\n", disc.c_str());
         return 1;
+    }
+
+    const std::string boot_serial = disc_boot_name();
+    const int pal_code = pal_disc_code(boot_serial);
+    pal_disc = pal_code != 0;
+    if (pal_disc) {
+        gt2_boot = pal_code != 20;
+        g_hooks_on = 0;
+        gt60_enabled = 0;
+        arcade_timescale_enabled = 0;
+        arcade_manufacturers_enabled = false;
+        simulation_credits_enabled = false;
+        g_clock_multiplier = 1;
+        LOGI("PAL disc: 50 Hz, regional patches disabled");
     }
 
     // controllers keep working when the window is not focused
@@ -1981,7 +2038,7 @@ int main(int argc, char** argv) {
     bios_init();
     // one engine for GT1 and both GT2 discs: a disc that is not the recompiled GT1 runs on the
     // interpreter, and the GT1-only changes (km/h, 60 fps races, arcade tweaks) stay off for it
-    if (!gt2_boot && !disc_is_recompiled()) gt2_boot = true;
+    if (!pal_disc && !gt2_boot && !disc_is_recompiled()) gt2_boot = true;
     if (gt2_boot) {
         // the recompiled GT2 code is switched on at boot when the disc matches (bios.cpp);
         // otherwise everything runs on the interpreter
@@ -1990,14 +2047,14 @@ int main(int argc, char** argv) {
         gt2_kmh = g_hooks_on != 0;
         gt2_sixty = gt60_enabled != 0;
         // GT2's races need more than GT1's 2x to draw every one of the 60 frames
-        g_clock_multiplier = 3;
+        g_clock_multiplier = pal_disc ? 1 : 3;
         if (const char* clock = getenv("GT_CLOCK")) g_clock_multiplier = std::max(1, atoi(clock));
         g_hooks_on = 0;
         arcade_timescale_enabled = 0;
         arcade_manufacturers_enabled = false;
         simulation_credits_enabled = false;
         LOGI("game: Gran Turismo 2");
-        gt2_patches_start();
+        gt2_patches_start(boot_serial);
     }
 #ifdef GT_ACHIEVEMENTS
     ra_init();

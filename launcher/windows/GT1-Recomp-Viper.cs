@@ -35,11 +35,9 @@ sealed partial class Launcher : Form
     readonly Label status = new Label();
     readonly ToolTip tip = new ToolTip();
     static readonly string InstallFolder = GameFolder;
+    const string DiscImportTempPrefix = ".gt-import-";
     readonly CheckBox metricSpeedometer = new CheckBox();
-    static readonly string InstalledBin = Path.Combine(InstallFolder, "SCUS-94194-rev1.bin");
     // An image installed from a CHD is kept compressed: the runtime reads CHD directly.
-    static readonly string InstalledChd = Path.Combine(InstallFolder, "SCUS-94194-rev1.chd");
-    static string InstalledDisc { get { return IsValidInstalledChd() ? InstalledChd : InstalledBin; } }
     bool installed;
     bool busy;
 
@@ -58,10 +56,11 @@ sealed partial class Launcher : Form
     [STAThread]
     static void Main()
     {
+        LoadStartupLanguage();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (sender, e) => {
             LogCrash(e.Exception);
-            MessageBox.Show("Ocorreu um erro, registrado em data\\launcher-erro.log:\n\n" + e.Exception.Message, "GT Recomp",
+            MessageBox.Show(Translate("Ocorreu um erro, registrado em data\\launcher-erro.log:") + "\n\n" + e.Exception.Message, "GT Recomp",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         };
         AppDomain.CurrentDomain.UnhandledException += (sender, e) => LogCrash(e.ExceptionObject as Exception ?? new Exception(Convert.ToString(e.ExceptionObject)));
@@ -75,7 +74,7 @@ sealed partial class Launcher : Form
         using (var session = new System.Threading.Mutex(true, "GTRecomp_Launcher_Session", out first))
         {
             if (first) Application.Run(new Launcher());
-            else MessageBox.Show("O launcher já está aberto.", "GT Recomp");
+            else MessageBox.Show(Translate("O launcher já está aberto."), "GT Recomp");
         }
     }
 
@@ -165,7 +164,7 @@ sealed partial class Launcher : Form
     readonly Label settingsHeading = new Label();
     readonly Panel footerLine = new Panel();
     readonly Button dashboardFullscreenButton = new LauncherButton();
-    readonly Button sessionMenu = new LauncherButton { PanelMetal = true };
+    readonly Button sessionMenu = new LauncherButton { RacePanel = true, Keycap = "Esc" };
     readonly ContextMenuStrip sessionActions = new ContextMenuStrip();
     bool dashboardFullscreen;
     bool restoreDashboardFullscreen;
@@ -257,16 +256,24 @@ sealed partial class Launcher : Form
         StartControllerNavigation();
         Shown += async delegate {
             ApplyStartupMonitor();
-            await ListDevices();
+            await Task.WhenAll(RefreshInstalledDiscs(), ListDevices());
         };
 
+        preferenceWriteTimer.Tick += delegate { FlushPendingPreferences(); };
         FormClosing += delegate(object sender, FormClosingEventArgs args) {
-            if (busy && args.CloseReason == CloseReason.UserClosing) { args.Cancel = true; CloseGame(); }
+            FlushPendingPreferences();
+            if (busy && args.CloseReason == CloseReason.UserClosing)
+            {
+                args.Cancel = true;
+                if (discImportFile != null && !discImportFinished)
+                    MessageBox.Show(this, Translate("A instalação do disco está em andamento. Aguarde a conclusão antes de fechar."),
+                        Translate("Instalação do disco"), MessageBoxButtons.OK, MessageBoxIcon.Information);
+                else CloseGame();
+            }
         };
         Activated += delegate { RefreshMemory(); };
 
         LoadPreferences();
-        installed = HasInstalledDisc();
         UpdateInstallControls();
         loading = false;
         UpdateQualityControls();
@@ -301,21 +308,104 @@ sealed partial class Launcher : Form
 
     void UpdateInstallControls()
     {
-        play.Text = installed ? "▶  Jogar" : "Selecionar disco";
+        play.Text = Translate(installed ? "▶  Jogar" : "Selecionar disco");
         if (pictureHome != null) pictureHome.Invalidate();
         play.AccessibleName = play.Text;
         play.Enabled = !busy;
     }
 
-    bool HasInstalledDisc()
+    readonly string[] installedDiscs = new string[3];
+    static readonly string[] DiscExtensions = { ".chd", ".cue", ".bin", ".iso" };
+
+    readonly string[] americanDiscs = new string[3];
+    readonly string[] europeanDiscs = new string[3];
+
+    void SelectInstalledRegion()
     {
+        for (int i = 0; i < installedDiscs.Length; i++)
+            installedDiscs[i] = americanDiscs[i] ?? europeanDiscs[i];
+        installed = installedDiscs[0] != null;
+    }
+
+    Task<string[]> discScan;
+    bool choosingDisc, checkingPlayDisc;
+
+    async Task RefreshInstalledDiscs(bool refreshAfterPending = false)
+    {
+        // An earlier scan may have captured the directory before an import committed.
+        if (refreshAfterPending && discScan != null) await RefreshInstalledDiscs();
+        if (IsDisposed || Disposing) return;
+        var pending = discScan ?? (discScan = Task.Run((Func<string[]>)ScanInstalledDiscs));
         try
         {
-            if (IsValidInstalledChd()) return true;
-            return CheckBuild(ResolveBin(InstalledBin)) == "SCUS-94194";
+            var discs = await pending;
+            if (IsDisposed || Disposing || discScan != pending) return;
+            ApplyInstalledDiscs(discs);
+            UpdateInstallControls();
+            if (tv != null && tv.Visible) tv.Rebuild(false);
         }
-        catch (IOException) { return false; }
-        catch (UnauthorizedAccessException) { return false; }
+        finally
+        {
+            if (discScan == pending) discScan = null;
+        }
+    }
+
+    void ApplyInstalledDiscs(string[] discs)
+    {
+        Array.Copy(discs, 0, americanDiscs, 0, americanDiscs.Length);
+        Array.Copy(discs, americanDiscs.Length, europeanDiscs, 0, europeanDiscs.Length);
+        SelectInstalledRegion();
+    }
+
+    static string[] ScanInstalledDiscs()
+    {
+        var discs = new string[6];
+        if (!Directory.Exists(InstallFolder) || !File.Exists(UnifiedRuntime)) return discs;
+        string[] files;
+        try { files = Directory.GetFiles(InstallFolder); }
+        catch (IOException) { return discs; }
+        catch (UnauthorizedAccessException) { return discs; }
+
+        var tested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string candidate in files
+            .Where(path => !Path.GetFileName(path).StartsWith(DiscImportTempPrefix, StringComparison.OrdinalIgnoreCase)
+                && DiscExtensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase))
+            .OrderBy(path => Array.FindIndex(DiscExtensions, ext => ext.Equals(Path.GetExtension(path), StringComparison.OrdinalIgnoreCase)))
+            .ThenBy(path => path, StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                string image = Path.GetExtension(candidate).Equals(".cue", StringComparison.OrdinalIgnoreCase)
+                    ? ResolveBin(candidate) : candidate;
+                if (!Path.GetDirectoryName(image).Equals(InstallFolder, StringComparison.OrdinalIgnoreCase) || !tested.Add(image)) continue;
+                int slot = IdentifyDisc(image);
+                if (slot < 0) continue;
+                if (discs[slot] == null) discs[slot] = image;
+                if (discs.All(path => path != null)) break;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        }
+        return discs;
+    }
+
+    static int IdentifyDisc(string image)
+    {
+        using (var probe = Process.Start(new ProcessStartInfo(UnifiedRuntime, "--identify-disc " + Quote(image)) {
+            WorkingDirectory = Base, UseShellExecute = false, CreateNoWindow = true
+        }))
+        {
+            if (!probe.WaitForExit(5000))
+            {
+                probe.Kill();
+                probe.WaitForExit();
+                return -1;
+            }
+            int code = probe.ExitCode;
+            if (code >= 10 && code <= 12) return code - 10;
+            return code >= 20 && code <= 22 ? code - 17 : -1;
+        }
     }
 
     static GlassCard Tile(Control parent, string heading, int x, int y, int w, int h)
@@ -421,7 +511,7 @@ sealed partial class Launcher : Form
     void BuildDisplaySettings()
     {
         var display = Tile(pages[3], "Tela e apresentação", 0, 0, 452, 560);
-        AddVideoChoice(display, "Proporção", aspect, 54, "4:3 original", "16:9", "Preencher");
+        AddVideoChoice(display, "Proporção", aspect, 54, "4:3 original", "16:9", "Preencher", "21:9 Ultrawide");
         AddVideoChoice(display, "Monitor do launcher", monitorChoice, 97,
             new[] { "Automático" }.Concat(Screen.AllScreens.Select((screen, index) =>
                 (index + 1) + " · " + screen.Bounds.Width + " × " + screen.Bounds.Height +
@@ -540,12 +630,12 @@ sealed partial class Launcher : Form
                 }
                 RefreshBezels(selected);
                 SavePreferences();
-                status.Text = "Moldura selecionada para a próxima sessão em tela cheia 4:3.";
+                status.Text = Translate("Moldura selecionada para a próxima sessão em tela cheia 4:3.");
             }
             catch (Exception ex)
             {
                 if (!(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is OutOfMemoryException)) throw;
-                status.Text = "Não foi possível importar a moldura. " + ex.Message;
+                status.Text = Translate("Não foi possível importar a moldura.") + " " + ex.Message;
             }
         }
     }
@@ -564,7 +654,7 @@ sealed partial class Launcher : Form
         catch (Exception ex)
         {
             if (!(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is OutOfMemoryException)) throw;
-            status.Text = "Não foi possível abrir a moldura PNG.";
+            status.Text = Translate("Não foi possível abrir a moldura PNG.");
         }
     }
 
@@ -623,7 +713,7 @@ sealed partial class Launcher : Form
     {
         var quality = Tile(pages[1], "GPU e apresentação", 0, 864, 906, 262);
         // com duas placas (notebooks), "Economia de bateria" pede a integrada; a automática usa a mais rápida
-        string[] cards = AdapterNames();
+        string[] cards = recommendedAdapters ?? (recommendedAdapters = AdapterNames());
         AddVideoChoice(quality, "Placa de vídeo", videoAdapter, 52,
             new[] { "Automática" }.Concat(cards.Length >= 2 ? new[] { PowerSavingChoice } : new string[0]).Concat(cards).ToArray());
         videoAdapter.Width = 307;
@@ -719,7 +809,7 @@ sealed partial class Launcher : Form
         {
             if (!File.Exists(path) && !Directory.Exists(path))
             {
-                status.Text = "O arquivo ainda não foi criado. Inicie o jogo primeiro.";
+                status.Text = Translate("O arquivo ainda não foi criado. Inicie o jogo primeiro.");
                 return;
             }
             Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
@@ -782,7 +872,7 @@ sealed partial class Launcher : Form
             UpdateQualityControls();
             SavePreferences();
             SaveTvPreferences();
-            if (!starting) status.Text = "Perfil Compatibilidade aplicado à próxima sessão.";
+            if (!starting) status.Text = Translate("Perfil Compatibilidade aplicado à próxima sessão.");
             return;
         }
         scale.SelectedIndex = ProfileScale[profile];
@@ -797,7 +887,7 @@ sealed partial class Launcher : Form
         loading = starting;
         UpdateQualityControls();
         SavePreferences();
-        if (!starting) status.Text = "Perfil aplicado à próxima sessão.";
+        if (!starting) status.Text = Translate("Perfil aplicado à próxima sessão.");
     }
 
     int MatchingProfile()
@@ -950,7 +1040,7 @@ sealed partial class Launcher : Form
                     int index = Array.IndexOf(InternalScales, value);
                     if (index >= 0) scale.SelectedIndex = index;
                 }
-                else if (entry[0] == "aspect" && value >= 0 && value <= 2) aspect.SelectedIndex = value;
+                else if (entry[0] == "aspect" && value >= 0 && value < aspect.Items.Count) aspect.SelectedIndex = value;
                 else if (entry[0] == "pgxp") pgxp.Checked = value != 0;
                 else if (entry[0] == "true_color") trueColor.Checked = value != 0;
                 else if (entry[0] == "smooth_hud") smoothHud.Checked = value != 0;
@@ -996,11 +1086,40 @@ sealed partial class Launcher : Form
         catch (UnauthorizedAccessException) { }
     }
 
+    readonly Timer preferenceWriteTimer = new Timer { Interval = 250 };
+    bool preferencesPending, tvPreferencesPending;
+
+    void SchedulePreferenceWrite()
+    {
+        preferenceWriteTimer.Stop();
+        preferenceWriteTimer.Start();
+    }
+
+    void FlushPendingPreferences()
+    {
+        preferenceWriteTimer.Stop();
+        if (preferencesPending)
+        {
+            preferencesPending = false;
+            WritePreferences();
+            UpdateSessionSummary();
+        }
+        if (tvPreferencesPending)
+        {
+            tvPreferencesPending = false;
+            WriteTvPreferences();
+        }
+    }
+
     void SavePreferences()
     {
         if (loading) return;
-        UpdateSessionSummary();
-        UpdateInstallControls();
+        preferencesPending = true;
+        SchedulePreferenceWrite();
+    }
+
+    void WritePreferences()
+    {
         try
         {
             Directory.CreateDirectory(LauncherDataFolder);
@@ -1030,8 +1149,8 @@ sealed partial class Launcher : Form
                 "pgxp=" + (pgxp.Checked ? "1" : "0"), "output_filter=" + MenuFilterToSaved[outputFilter.SelectedIndex], "integer_scale=" + (integerScaling.Checked ? "1" : "0"), "renderer=" + RendererValue, "movie_filter=" + movieFilter.SelectedIndex, "movie_4_3=" + (movieFourThree.Checked ? "1" : "0"), "crop_edges=" + (cropEdges.Checked ? "1" : "0"), "fullscreen_start=" + (fullscreenAtStartup.Checked ? "1" : "0"), "player_two=" + (enablePlayerTwo.Checked ? "1" : "0"), "startup_monitor=" + monitorChoice.SelectedIndex, "overlay_open=" + (showOverlayAtStartup.Checked ? "1" : "0"), "panel_position=" + Math.Max(0, panelPosition.SelectedIndex), "initial_volume=" + defaultVolume.Value
             });
         }
-        catch (IOException) { status.Text = "Não foi possível salvar as configurações nesta pasta."; }
-        catch (UnauthorizedAccessException) { status.Text = "Sem permissão para salvar as configurações nesta pasta."; }
+        catch (IOException) { status.Text = Translate("Não foi possível salvar as configurações nesta pasta."); }
+        catch (UnauthorizedAccessException) { status.Text = Translate("Sem permissão para salvar as configurações nesta pasta."); }
     }
 
     // IDs 2 and 3 are Sharp and Adaptive in the existing preference file.
@@ -1075,7 +1194,7 @@ sealed partial class Launcher : Form
         return selected == 6 && !X86Runtime && !ArmHost ? 6 : 1;
     }
 
-    string GameOptions(bool gt2 = false)
+    string GameOptions(bool gt2 = false, bool pal = false)
     {
         int selectedScale = InternalScales[scale.SelectedIndex];
         if (selectedScale == 0)
@@ -1099,7 +1218,7 @@ sealed partial class Launcher : Form
         int driver = EffectiveRenderDriver();
 
         return " --scale " + selectedScale
-            + " --aspect " + new[] { "4:3", "16:9", "fill" }[aspect.SelectedIndex]
+            + " --aspect " + new[] { "4:3", "16:9", "fill", "21:9" }[aspect.SelectedIndex]
             + (pgxp.Checked ? " --pgxp" : " --no-pgxp")
             + (modern && trueColor.Checked ? " --true-color --no-dither" : " --dither")
             + new[] { " --nearest-filter", " --fsr",
@@ -1109,11 +1228,12 @@ sealed partial class Launcher : Form
                 ? " --linear-polygons --texture-filter " + (textureFilter.SelectedIndex == 2 ? "jinc2" : "bilinear") : "")
             + (modern && smoothHud.Checked ? " --smooth-hud" : "")
             + (modern && hdTextures.Checked ? " --hd-menu-images" : "")  // letras e HUD em HD: GT1 e GT2
-            + (modern && races60.Checked ? " --gt60-rev1" : "")  // corridas a 60 fps: GT1 e GT2
+            + (gt2 && gt2DrawDistance ? " --gt2-draw-distance" : "")
+            + (modern && !pal && races60.Checked ? " --gt60-rev1" : "")  // corridas a 60 fps: GT1 e GT2
             + (modern && textureLod.Checked ? " --texture-lod" : "")
             + (modern && gpuAntiAliasing.Checked ? " --gpu-aa" : "")
             + (modern && colorGrade.SelectedIndex > 0 && colorLut == 0 ? " --color-grade " + (colorGrade.SelectedIndex == 1 ? "vivid" : "cinema") : "")
-            + (modern && metricSpeedometer.Checked ? " --kmh" : "")  // km/h (e kg, m) também no GT2
+            + (modern && !pal && metricSpeedometer.Checked ? " --kmh" : "")  // km/h (e kg, m) também no GT2
             + (modern && videoSync.Checked ? " --vsync" : "")
             + (modern && pgxp.Checked && perspectiveTextures.Checked ? " --pgxp-textures" : "")
             + (modern && pgxp.Checked && perspectiveTextures.Checked ? " --pgxp-colors" : "")
@@ -1148,7 +1268,7 @@ sealed partial class Launcher : Form
             {
                 string folder = MemoryCardFolder;
                 File.Copy(Path.Combine(folder, "memcard" + slot + ".mcd"), dialog.FileName, true);
-                status.Text = "Cópia do Memory Card exportada.";
+                status.Text = Translate("Cópia do Memory Card exportada.");
             }
             catch (IOException ex) { status.Text = ex.Message; }
             catch (UnauthorizedAccessException ex) { status.Text = ex.Message; }
@@ -1175,7 +1295,7 @@ sealed partial class Launcher : Form
     static void StyleButton(Button button, string text, int x, int y, int w, int h, Color color)
     {
         button.Bounds = new Rectangle(x, y, w, h);
-        button.Text = text;
+        button.Text = Translate(text);
         button.FlatStyle = FlatStyle.Flat;
         button.FlatAppearance.BorderSize = 0;
         button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(color, 0.18f);
@@ -1185,51 +1305,109 @@ sealed partial class Launcher : Form
         button.Cursor = Cursors.Hand;
     }
 
-    async Task PrimaryAction()
+    string discImportFile, discImportMessage, discImportError;
+    int discImportPercent = -1;
+    int discImportMode = -1;
+    bool discImportFinished, discImportSucceeded;
+
+    void ShowDiscImport(string message, int percent, bool finished = false, bool succeeded = false)
     {
-        if (busy) return;
-        installed = HasInstalledDisc();
-        UpdateInstallControls();
-        if (installed)
-            await Play();
-        else
+        discImportMessage = message;
+        discImportPercent = percent;
+        discImportFinished = finished;
+        discImportSucceeded = succeeded;
+        pictureHome.RefreshDiscImport();
+    }
+
+    async Task PrimaryAction(int gt2Mode = -1, bool discListFresh = false)
+    {
+        if (busy || choosingDisc || checkingPlayDisc) return;
+        choosingDisc = true;
+        try
         {
-            using (var picker = new OpenFileDialog { Title = "Selecionar Gran Turismo USA Rev 1", Filter = "Disco de Gran Turismo|*.bin;*.cue;*.chd" })
+            if (!discListFresh) await RefreshInstalledDiscs();
+            if (IsDisposed || Disposing || busy) return;
+            int slot = gt2Mode + 1;
+            if (installedDiscs[slot] != null) { await Play(gt2Mode, discListFresh: true); return; }
+            using (var picker = new OpenFileDialog {
+                Title = Translate("Selecionar disco de Gran Turismo"),
+                Filter = Translate("Disco de Gran Turismo") + "|*.bin;*.cue;*.chd;*.iso"
+            })
             {
                 if (picker.ShowDialog(this) != DialogResult.OK) return;
                 string source = picker.FileName;
                 busy = true;
-                try { await Task.Run(() => InstallOwnDisc(source)); installed = HasInstalledDisc(); }
-                catch (Exception ex) { MessageBox.Show(this, ex.Message, "Instalação do disco"); }
+                discImportMode = gt2Mode;
+                discImportFile = Path.GetFileName(source);
+                discImportError = null;
+                ShowDiscImport("Validando imagem…", -1);
+                var progress = new Progress<int>(percent => {
+                    if (!IsDisposed && !discImportFinished && discImportPercent >= -1)
+                        ShowDiscImport("Copiando imagem…", percent);
+                });
+                try
+                {
+                    var target = await Task.Run(() => InstallOwnDisc(source, slot, progress));
+                    ShowDiscImport("Confirmando disco…", -2);
+                    if (!await ConfirmImportedDisc(target, slot))
+                        throw new IOException("A imagem copiada não foi reconhecida na pasta game.");
+                    ShowDiscImport("Disco instalado", 100, true, true);
+                }
+                catch (Exception ex)
+                {
+                    discImportError = ex.Message;
+                    ShowDiscImport("Instalação não concluída", -1, true);
+                }
                 finally { busy = false; UpdateInstallControls(); }
             }
         }
+        finally { choosingDisc = false; }
     }
 
-    static void InstallOwnDisc(string source)
+    async Task<bool> ConfirmImportedDisc(string target, int slot)
     {
-        bool chd = Path.GetExtension(source).Equals(".chd", StringComparison.OrdinalIgnoreCase);
-        string stage = Path.Combine(ExtractFolder, Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(stage);
+        await RefreshInstalledDiscs(refreshAfterPending: true);
+        if (String.Equals(americanDiscs[slot], target, StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(europeanDiscs[slot], target, StringComparison.OrdinalIgnoreCase)) return true;
+        // A preferred copy of this edition may win the scan.
+        int edition = await Task.Run(() => IdentifyDisc(target));
+        return (edition == slot && americanDiscs[slot] != null) ||
+            (edition == slot + 3 && europeanDiscs[slot] != null);
+    }
+
+    static string InstallOwnDisc(string source, int expectedSlot, IProgress<int> progress)
+    {
+        string image = Path.GetExtension(source).Equals(".cue", StringComparison.OrdinalIgnoreCase) ? ResolveBin(source) : source;
+        int slot = IdentifyDisc(image);
+        if (slot != expectedSlot && slot != expectedSlot + 3)
+            throw new IOException("A imagem não corresponde ao jogo ou modo selecionado. Use um disco compatível em CHD, BIN, CUE ou ISO de 2352 bytes.");
+        Directory.CreateDirectory(InstallFolder);
+        string target = Path.Combine(InstallFolder, Path.GetFileName(image));
+        if (image.Equals(target, StringComparison.OrdinalIgnoreCase)) return target;
+        string partial = Path.Combine(InstallFolder, DiscImportTempPrefix + Guid.NewGuid().ToString("N") + Path.GetExtension(image));
         try
         {
-            string copy = Path.Combine(stage, chd ? "image.chd" : "image.bin");
-            File.Copy(chd ? source : ResolveBin(source), copy);
-            if (chd)
+            using (var input = new FileStream(image, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                string cue = Path.Combine(stage, "verify.cue");
-                ExtractChd(copy, cue, Path.Combine(stage, "verify.bin"));
-                CheckBuild(ResolveBin(cue));
+                var buffer = new byte[1024 * 1024];
+                long copied = 0, total = input.Length;
+                int reported = 0, count;
+                progress.Report(0);
+                while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    output.Write(buffer, 0, count);
+                    copied += count;
+                    int percent = Math.Min(99, (int)(copied * 100 / total));
+                    if (percent != reported) progress.Report(reported = percent);
+                }
             }
-            else CheckBuild(copy);
-            Directory.CreateDirectory(InstallFolder);
-            string target = chd ? InstalledChd : InstalledBin;
-            if (File.Exists(target)) File.Replace(copy, target, target + "." + Guid.NewGuid().ToString("N") + ".bak");
-            else File.Move(copy, target);
-
-            verifiedChdHash = null;
+            if (IdentifyDisc(partial) != slot)
+                throw new IOException("A cópia temporária do disco não passou na validação.");
+            File.Move(partial, target);
         }
-        finally { Directory.Delete(stage, true); }
+        finally { if (File.Exists(partial)) File.Delete(partial); }
+        return target;
     }
 
     static string ResolveBin(string path)
@@ -1243,7 +1421,20 @@ sealed partial class Launcher : Form
                 !Regex.IsMatch(cue, @"^[ \t]*INDEX[ \t]+01[ \t]+00:00:00[ \t]*\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase))
                 throw new IOException("Use um CUE com uma faixa MODE2/2352 iniciando em 00:00:00.");
             var name = files[0].Groups[1].Success ? files[0].Groups[1].Value : files[0].Groups[2].Value;
-            path = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path), name));
+            string folder = Path.GetDirectoryName(Path.GetFullPath(path));
+            string prefix = folder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            const string invalidPath = "O CUE deve referenciar um BIN dentro da pasta do disco.";
+            if (Path.IsPathRooted(name) || name.IndexOf(':') >= 0) throw new IOException(invalidPath);
+            path = Path.GetFullPath(Path.Combine(folder, name));
+            if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || path.Length == prefix.Length)
+                throw new IOException(invalidPath);
+            // A child junction or symbolic link could redirect an otherwise local reference.
+            string current = folder;
+            foreach (string part in path.Substring(prefix.Length).Split(Path.DirectorySeparatorChar))
+            {
+                current = Path.Combine(current, part);
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new IOException(invalidPath);
+            }
         }
         var info = new FileInfo(path);
         if (!info.Exists) throw new IOException("O arquivo BIN referenciado pelo CUE não foi encontrado.");
@@ -1252,16 +1443,84 @@ sealed partial class Launcher : Form
         return path;
     }
 
-    async Task Play(int gt2Disc = -1)
+    Action<int> discRegionController;
+
+    string ChooseDiscRegion(string title, string american, string european)
+    {
+        using (var dialog = new Form {
+            Text = title, ClientSize = new Size(410, 112), AutoScaleMode = AutoScaleMode.Dpi,
+            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false,
+            BackColor = Color.FromArgb(18, 24, 33), ForeColor = Color.White
+        })
+        {
+            dialog.Controls.Add(LabelAt(Translate("Qual versão você quer jogar?"), 18, 12, 375, 30, 11, Color.White, true));
+            var usa = new LauncherButton();
+            var pal = new LauncherButton();
+            StyleButton(usa, Translate("Estados Unidos"), 18, 52, 180, 42, Blue);
+            StyleButton(pal, Translate("Europa"), 212, 52, 180, 42, Color.FromArgb(137, 36, 53));
+            usa.DialogResult = DialogResult.Yes;
+            pal.DialogResult = DialogResult.No;
+            dialog.Controls.AddRange(new Control[] { usa, pal });
+            dialog.ActiveControl = usa;
+            dialog.KeyPreview = true;
+            dialog.KeyDown += (sender, e) => {
+                if (e.KeyCode == Keys.Escape) dialog.DialogResult = DialogResult.Cancel;
+                else if (e.KeyCode == Keys.Left) usa.Focus();
+                else if (e.KeyCode == Keys.Right) pal.Focus();
+            };
+            discRegionController = pressed => {
+                if ((pressed & PadLeft) != 0) usa.Focus();
+                if ((pressed & PadRight) != 0) pal.Focus();
+                if ((pressed & PadBack) != 0) dialog.DialogResult = DialogResult.Cancel;
+                else if ((pressed & PadConfirm) != 0) dialog.DialogResult = pal.Focused ? DialogResult.No : DialogResult.Yes;
+            };
+            try
+            {
+                var result = dialog.ShowDialog(this);
+                return result == DialogResult.Yes ? american : result == DialogResult.No ? european : null;
+            }
+            finally { discRegionController = null; }
+        }
+    }
+
+    async Task Play(int gt2Disc = -1, string resumeDisc = null, bool discListFresh = false)
     {
         bool gt2 = gt2Disc >= 0;
-        if (busy || (!gt2 && !installed)) return;
+        if (busy) return;
         string title = gt2 ? "Gran Turismo 2" : "Gran Turismo";
-        string runtime = SelectedRuntime();  // um motor para GT1, GT2 Arcade e GT2 Simulação (64/32 bits, com ou sem conquistas)
-        string discPath = gt2 ? Path.Combine(InstallFolder, Gt2DiscFiles[gt2Disc]) : InstalledDisc;
-        string workingFolder = gt2 ? Path.Combine(DataFolder, "gt2", gt2Disc == 0 ? "arcade" : "simulation") : Gt1DataFolder;
-        string error = !File.Exists(runtime) ? "Motor indisponível: " + Path.GetFileName(runtime)
-            : gt2 && !File.Exists(discPath) ? "CHD do modo selecionado ausente." : null;
+        int slot = gt2 ? gt2Disc + 1 : 0;
+        if (checkingPlayDisc) return;
+        if (!discListFresh)
+        {
+            checkingPlayDisc = true;
+            try { await RefreshInstalledDiscs(); }
+            finally { checkingPlayDisc = false; }
+            if (IsDisposed || Disposing || busy) return;
+        }
+        string discPath = resumeDisc;
+        if (resumeDisc != null && resumeDisc != americanDiscs[slot] && resumeDisc != europeanDiscs[slot])
+        {
+            resumeNext = false;
+            status.Text = Translate("O disco da sessão não está mais disponível.");
+            return;
+        }
+        if (discPath == null)
+        {
+            string american = americanDiscs[slot], european = europeanDiscs[slot];
+            discPath = american ?? european;
+            if (american != null && european != null)
+            {
+                string pickerTitle = gt2 ? (gt2Disc == 0 ? "Gran Turismo 2 — Arcade" : Translate("Gran Turismo 2 — Simulação")) : title;
+                discPath = ChooseDiscRegion(pickerTitle, american, european);
+                if (discPath == null) return;
+            }
+        }
+        bool pal = discPath != null && discPath == europeanDiscs[slot];
+        string runtime = pal || (gt2 && gt2DrawDistance) ? UnifiedRuntime : SelectedRuntime();
+        string workingFolder = GameSessionFolder(gt2Disc, pal);
+        string error = !File.Exists(runtime) ? Translate("Motor indisponível:") + " " + Path.GetFileName(runtime)
+            : !File.Exists(discPath) ? Translate("Disco compatível ausente na pasta game.") : null;
         if (error != null)
         {
             status.Text = error;
@@ -1271,18 +1530,21 @@ sealed partial class Launcher : Form
 
         busy = true;
         // GT1 e GT2 usam os mesmos cartões 1 e 2 (data\memory_card\memcard1/2.mcd, sincronizados com a pasta escolhida)
-        if (!SyncMemoryCards(true) || !ShareSessionCards(workingFolder, true)) { busy = false; return; }
+        bool cardConflict;
+        if (!SyncMemoryCards(true) || !ShareSessionCards(workingFolder, true, out cardConflict)) { busy = false; return; }
         SavePreferences();
+        FlushPendingPreferences();
         sessionGt2 = gt2;
+        sessionPal = pal;
         sessionFolder = workingFolder;
         UpdateLiveBezelLabel();
         bool modern = gt2 || UseModernRuntime;
-        string options = GameOptions(gt2) + (gt2 ? " --gt2-disc" : "") + (resumeNext ? " --load-state 99" : "");
+        string options = GameOptions(gt2, pal) + (gt2 ? " --gt2-disc" : "") + (resumeNext ? " --load-state 99" : "");
         bool vulkan = modern && EffectiveRenderDriver() == 6;
         string adapter = modern && videoAdapter.SelectedIndex > 0 ? videoAdapter.Text : null;
         RefreshMemory();
         play.Enabled = false;
-        status.Text = "Abrindo " + title + "…";
+        status.Text = String.Format(Translate("Abrindo {0}…"), title);
         // Tela cheia ao iniciar usa a mesma sessão do jogo em janela: Esc volta para a janela com o painel.
         bool startFullscreen = modern && (fullscreenAtStartup.Checked || (resumeNext && relaunchFullscreen));
         resumeNext = false;
@@ -1294,13 +1556,13 @@ sealed partial class Launcher : Form
                 activeWindow = child;
                 if (volume.Value != 100) SendGameCommand(13, volume.Value);
                 overlayTimer.Start();
-                gameNotice.Text = title + " em execução";
+                gameNotice.Text = String.Format(Translate("{0} em execução"), title);
                 fullButton.Enabled = stopButton.Enabled = sessionMenu.Enabled = true;
                 if ((restoreDashboardFullscreen || startFullscreen) && !fullscreen) ToggleFullscreen();
                 LayoutGame();
                 FocusGame();
             }))));
-            status.Text = "Pronto para jogar novamente.";
+            status.Text = Translate("Pronto para jogar novamente.");
         }
         catch (Exception ex)
         {
@@ -1311,10 +1573,12 @@ sealed partial class Launcher : Form
         {
             gameSettingsOpen = false;
             EndGameView();
-            ShareSessionCards(workingFolder, false);
-            SyncMemoryCards(false);
+            if (ShareSessionCards(workingFolder, false, out cardConflict)) SyncMemoryCards(false);
+            else if (cardConflict)
+                MessageBox.Show(this, Translate("O cartão da sessão e o cartão global foram preservados. Abra o mesmo jogo para escolher qual versão usar."),
+                    "Memory Card", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             CheckEightTimesFallback(workingFolder);
-            sessionGt2 = false;
+            sessionGt2 = sessionPal = false;
             sessionFolder = null;
             busy = false;
             RefreshMemory();
@@ -1324,7 +1588,7 @@ sealed partial class Launcher : Form
                 // configurações aplicadas por cima do jogo: abre de novo, do ponto em que estava
                 relaunchAfterGame = false;
                 resumeNext = relaunchFromState;
-                BeginInvoke(new Action(async () => await Play(gt2Disc)));
+                BeginInvoke(new Action(async () => await Play(gt2Disc, discPath)));
             }
             else
             {
@@ -1383,10 +1647,6 @@ sealed partial class Launcher : Form
         // "Economia de bateria": o motor pede ao Windows a placa que gasta menos (a integrada)
         bool powerSaving = adapter == PowerSavingChoice;
         if (powerSaving) adapter = null;
-        // A CHD was verified when it was installed and is opened by the runtime directly.
-        bool chd = Path.GetExtension(path).Equals(".chd", StringComparison.OrdinalIgnoreCase);
-        var binPath = chd ? path : ResolveBin(path);
-        if (!chd) CheckBuild(binPath);
         bool standalone = host == IntPtr.Zero;
         if (!HasUniversalCrt(runtime))
             throw new IOException("Este Windows não tem o Universal C Runtime, necessário para o jogo. " +
@@ -1394,14 +1654,12 @@ sealed partial class Launcher : Form
                 "ou o Visual C++ Redistributable 2015-2022 " + (runtime.EndsWith("-x86.exe", StringComparison.OrdinalIgnoreCase) ? "x86" : "x64") +
                 " e abra o launcher de novo.");
         var game = new ProcessStartInfo(runtime,
-            Quote(binPath) + options + (standalone ? "" : " --launcher-host " + host.ToInt64()));
+            Quote(path) + options + (standalone ? "" : " --launcher-host " + host.ToInt64()));
         Directory.CreateDirectory(workingFolder);
         game.WorkingDirectory = workingFolder;
         game.UseShellExecute = false;
-        if (runtime == UnifiedRuntime &&
-            !X86Runtime &&
-            options.IndexOf(" --gt2-disc", StringComparison.Ordinal) >= 0)
-            game.EnvironmentVariables["GT2_NATIVE"] = "1";
+        // O modo nativo experimental só fica disponível ao executar o motor diretamente.
+        game.EnvironmentVariables.Remove("GT2_NATIVE");
         // jogo e launcher na mesma escala do Windows: a janela embutida não fica deslocada nem ampliada
         if (runtime == AchievementsRuntime)
         {
@@ -1432,6 +1690,17 @@ sealed partial class Launcher : Form
         {
             if (standalone)
             {
+                for (int attempt = 0; attempt < 400 && !process.HasExited; ++attempt)
+                {
+                    process.Refresh();
+                    IntPtr windowHandle = process.MainWindowHandle;
+                    if (windowHandle != IntPtr.Zero)
+                    {
+                        started(windowHandle);
+                        break;
+                    }
+                    System.Threading.Thread.Sleep(100);
+                }
                 process.WaitForExit();
                 if (process.ExitCode != 0)
                     throw new IOException("O jogo encerrou com erro. Consulte gt.log em Sobre.");
@@ -1457,7 +1726,7 @@ sealed partial class Launcher : Form
             process.WaitForExit();
             if (process.ExitCode == 74) throw new IOException("Falha ao gravar o Memory Card. Confira o espaço e as permissões da pasta data.");
             if (process.ExitCode != 0)
-                throw new IOException("O jogo encerrou com erro. Confira se a imagem é USA (Rev 1) e consulte gt.log.");
+                throw new IOException("O jogo encerrou com erro. Confira a revisão da imagem e consulte o log em Sobre.");
         }
     }
 
@@ -1758,7 +2027,7 @@ sealed partial class Launcher : Form
                 else DrawWordmark(g, r, 0, scale, null, false, null, null, Color.FromArgb(255, 255, 255), Color.FromArgb(232, 234, 242), Color.FromArgb(90, 232, 234, 242));
                 break;
             default:  // clássica
-                FillVertical(g, r, 0f, Color.FromArgb(36, 41, 52), 1f, Color.FromArgb(10, 13, 21));
+                FillVertical(g, r, 0f, OverlayTop, 1f, OverlayBottom);
                 Stripe(g, r, left, 1, 0, Math.Min(4, r.Width), left ? PoleBlue : PoleRed);
                 if (left) DrawBezelLogo(g, r, 0, scale, game, null);
                 else DrawWordmark(g, r, 0, scale, null, false, null, null, null, Color.FromArgb(195, 202, 216), Color.FromArgb(90, 195, 202, 216));
@@ -1769,8 +2038,8 @@ sealed partial class Launcher : Form
 
     Bitmap bezelArtwork;
     Rectangle gameViewport;
-    readonly Button fullButton = new LauncherButton();
-    readonly Button stopButton = new LauncherButton();
+    readonly Button fullButton = new LauncherButton { RacePanel = true, Keycap = "F11" };
+    readonly Button stopButton = new LauncherButton { RacePanel = true };
     readonly Label gameNotice = new Label();
     readonly Label devices = new Label();
     readonly ComboBox outputFilter = new ComboBox();
@@ -1817,8 +2086,7 @@ sealed partial class Launcher : Form
         if (fpsPosition.SelectedIndex == 1)
         {
             x = output.Right - fpsBadge.Width - margin;
-            var menuInGame = new Rectangle(sessionMenu.Left - gameView.Left, sessionMenu.Top - gameView.Top,
-                sessionMenu.Width, sessionMenu.Height);
+            var menuInGame = gameView.RectangleToClient(sessionMenu.RectangleToScreen(sessionMenu.ClientRectangle));
             if (fullscreen && menuInGame.IntersectsWith(new Rectangle(x, y, fpsBadge.Width, fpsBadge.Height)))
                 y = menuInGame.Bottom + 8;
         }
@@ -1848,7 +2116,7 @@ sealed partial class Launcher : Form
             FormBorderStyle = FormBorderStyle.Sizable;
             Bounds = dashboardBounds;
             WindowState = dashboardWindowState;
-            dashboardFullscreenButton.Text = "Tela cheia  F11";
+            dashboardFullscreenButton.Text = Translate("Tela cheia  F11");
         }
         else
         {
@@ -1859,7 +2127,7 @@ sealed partial class Launcher : Form
             WindowState = FormWindowState.Normal;
             FormBorderStyle = FormBorderStyle.None;
             Bounds = screen.Bounds;
-            dashboardFullscreenButton.Text = "Sair da tela cheia";
+            dashboardFullscreenButton.Text = Translate("Sair da tela cheia");
         }
     }
 
@@ -1873,6 +2141,7 @@ sealed partial class Launcher : Form
         if (activeWindow == IntPtr.Zero) return;
         uint launcherThread = GetCurrentThreadId();
         uint gameThread = GetWindowThreadProcessId(activeWindow, IntPtr.Zero);
+        if (gameThread == launcherThread) { SetFocus(activeWindow); return; }
         if (gameThread == 0 || !AttachThreadInput(launcherThread, gameThread, true)) return;
         try { SetFocus(activeWindow); }
         finally { AttachThreadInput(launcherThread, gameThread, false); }
@@ -1920,7 +2189,6 @@ sealed partial class Launcher : Form
                 return;
             }
             sessionActions.Close();
-            if (activeWindow != IntPtr.Zero) FocusGame();
         }
     }
 
@@ -1933,10 +2201,11 @@ sealed partial class Launcher : Form
         sessionActions.Show(sessionMenu, new Point(sessionMenu.Width, sessionMenu.Height), ToolStripDropDownDirection.BelowLeft);
     }
 
-    readonly Panel livePanel = new CompactCarbonPanel { BackColor = Card, AutoScroll = true };
-    readonly Button overlayButton = new LauncherButton();
+    readonly Panel livePanel = new ClassicOverlayPanel { BackColor = Card, AutoScroll = true };
+    readonly Panel gameToolbar = new ClassicOverlayPanel();
+    readonly LauncherButton overlayButton = new LauncherButton { RacePanel = true };
     readonly Label liveStatus = new Label();
-    readonly TrackBar volume = new TrackBar();
+    readonly GameVolumeSlider volume = new GameVolumeSlider();
     readonly Label volumeLabel = new Label();
     readonly Timer overlayTimer = new Timer { Interval = 400 };
     bool overlayOpen;
@@ -1945,72 +2214,85 @@ sealed partial class Launcher : Form
     Point idleCursor;
     DateTime idleSince = DateTime.Now;
     int sessionAspect;
-    readonly Button liveBezelButton = new LauncherButton { PanelMetal = true };
-    readonly Button liveClose = new LauncherButton { PanelMetal = true };
-    readonly Button liveMove = new LauncherButton { PanelMetal = true };
+    readonly LauncherButton liveBezelButton = new LauncherButton { RacePanel = true, CheckIndicator = true };
+    readonly Button liveClose = new LauncherButton { RacePanel = true };
+    readonly Button liveMove = new LauncherButton { RacePanel = true };
     readonly ComboBox panelPosition = new ComboBox();
     // posição do painel de jogo: 0 direita, 1 esquerda
     static readonly string[] PanelPositions = { "Direita", "Esquerda" };
-    static int LivePanelWidth { get { return D(247); } }
+    static int LivePanelWidth { get { return D(300); } }
     readonly ContextMenuStrip liveBezelMenu = new ContextMenuStrip();
+    readonly ContextMenuStrip liveAspectMenu = new ContextMenuStrip();
+    readonly LauncherButton liveAspect = new LauncherButton { RacePanel = true, SplitLabel = "Proporção" };
+    static readonly string[] LiveAspects = { "Original 4:3", "16:9", "Preencher", "21:9" };
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern int GetWindowText(IntPtr window, StringBuilder text, int maximum);
 
     void BuildLivePanel()
     {
-        livePanel.Controls.Add(PanelPlate("Painel de jogo", 12, 148, 35, 14, PoleBlue));
-        StyleButton(liveMove, "↔", 168, 14, 34, 30, Card);
+        AddLocalizedPanelPlate("Painel de jogo", 14, 188, 29, 15, Color.Empty);
+        StyleButton(liveMove, "✥", 211, 14, 32, 29, Card);
         liveMove.AccessibleName = "Mudar a posição do painel";
         liveMove.Click += delegate {
             panelPosition.SelectedIndex = (panelPosition.SelectedIndex + 1) % PanelPositions.Length;
             FocusGame();
         };
-        tip.SetToolTip(liveMove, "Mudar a posição do painel");
+        tip.SetToolTip(liveMove, Translate("Mudar a posição do painel"));
         livePanel.Controls.Add(liveMove);
-        StyleButton(liveClose, "×", 206, 14, 34, 30, Card);
+        StyleButton(liveClose, "×", 249, 14, 32, 29, Card);
         liveClose.AccessibleName = "Fechar o painel";
         liveClose.Click += delegate { if (overlayOpen) ToggleLivePanel(); };
-        tip.SetToolTip(liveClose, "Fechar o painel (abre de novo pelo botão Painel)");
+        tip.SetToolTip(liveClose, Translate("Fechar o painel"));
         livePanel.Controls.Add(liveClose);
-        StyleLabel(liveStatus, "Aguardando o jogo", 16, 54, 216, 30, 9, Color.White, false);
-        liveStatus.BackColor = Color.FromArgb(17, 20, 26);
-        liveStatus.Padding = new Padding(7, 0, 0, 0);
+        StyleLabel(liveStatus, Translate("Aguardando o jogo"), 15, 46, 266, 23, 10, Color.FromArgb(173, 185, 204), false);
+        liveStatus.BackColor = Color.Transparent;
         livePanel.Controls.Add(liveStatus);
-        livePanel.Controls.Add(PanelPlate("VÍDEO", 108, 216, 27, 10, PoleBlue));
-
-        LiveCommand("Proporção", 7, 16, 143, 103);
-        LiveCommand("Original 4:3", 14, 128, 143, 104);
-        LiveCommand("PGXP", 8, 16, 182, 103);
-        LiveCommand("Dithering", 9, 128, 182, 104);
-
-        LiveCommand("Escala inteira", 12, 16, 221, 216);
-        LiveCommand("Recortar bordas", 15, 16, 260, 216);
-        livePanel.Controls.Add(PanelPlate("SESSÃO", 301, 216, 27, 10, PoleRed));
-        LiveCommand("Pausa", 1, 16, 336, 103);
-        LiveCommand("Avanço rápido", 2, 128, 336, 104);
-        LiveCommand("Salvar estado", 3, 16, 375, 103);
-        LiveCommand("Carregar", 4, 128, 375, 104);
-        LiveCommand("Próximo slot", 5, 16, 414, 216);
-        StyleLabel(volumeLabel, "Volume · 100%", 16, 457, 216, 25, 9, Muted, true);
+        AddLocalizedPanelPlate("VÍDEO", 74, 266, 34, 11, Color.FromArgb(173, 185, 204));
+        StyleButton(liveAspect, LiveAspects[0], 15, 111, 266, 34, Card);
+        liveAspect.Font = new Font("Segoe UI", 10);
+        liveAspectMenu.Renderer = new ToolStripProfessionalRenderer(new LauncherMenuColors());
+        liveAspect.Click += delegate {
+            while (liveAspectMenu.Items.Count > 0) liveAspectMenu.Items[0].Dispose();
+            for (int i = 0; i < (sessionGt2 ? LiveAspects.Length : LiveAspects.Length - 1); i++)
+            {
+                int selected = i;
+                var option = new ToolStripMenuItem(Translate(LiveAspects[i])) { Checked = i == sessionAspect, ForeColor = Color.White };
+                option.Click += delegate {
+                    SendGameCommand(14, 0);
+                    for (int step = 0; step < selected; step++) SendGameCommand(7, 0);
+                    FocusGame();
+                };
+                liveAspectMenu.Items.Add(option);
+            }
+            liveAspectMenu.Show(liveAspect, new Point(0, liveAspect.Height));
+        };
+        livePanel.Controls.Add(liveAspect);
+        LiveCommand("PGXP", 8, 15, 152, 128);
+        LiveCommand("Dithering", 9, 151, 152, 130);
+        LiveCommand("Escala inteira", 12, 15, 192, 266);
+        LiveCommand("Recortar bordas", 15, 15, 232, 266);
+        AddLocalizedPanelPlate("SESSÃO", 275, 266, 34, 11, Color.FromArgb(173, 185, 204));
+        LiveCommand("Pausa", 1, 15, 312, 128);
+        LiveCommand("Avanço rápido", 2, 151, 312, 130);
+        LiveCommand("Salvar estado", 3, 15, 352, 128);
+        LiveCommand("Carregar", 4, 151, 352, 130);
+        LiveCommand("Próximo slot", 5, 15, 392, 266);
+        StyleLabel(volumeLabel, "Volume · 100%", 15, 438, 266, 24, 10, Color.White, false);
+        volumeLabel.BackColor = Color.Transparent;
+        livePanel.Controls.Add(new RaceDivider { Bounds = new Rectangle(15, 431, 266, 1) });
         livePanel.Controls.Add(volumeLabel);
-        volume.Bounds = new Rectangle(13, 485, 223, 34);
-        volume.BackColor = Color.FromArgb(16, 19, 24);
-        volume.Minimum = 0;
-        volume.Maximum = 100;
-        volume.Value = 100;
-        volume.TickFrequency = 25;
-        volume.SmallChange = 5;
-        volume.LargeChange = 10;
+        volume.Bounds = new Rectangle(15, 464, 266, 28);
         volume.AccessibleName = "Volume do jogo";
         volume.ValueChanged += delegate {
-            volumeLabel.Text = "Volume · " + volume.Value + "%";
+            volumeLabel.Text = String.Format(Translate("Volume · {0}%"), volume.Value);
             SendGameCommand(13, volume.Value);
         };
         livePanel.Controls.Add(volume);
-        StyleButton(liveBezelButton, "Moldura lateral", 16, 532, 205, 33, Card);
+        livePanel.Controls.Add(new RaceDivider { Bounds = new Rectangle(15, 501, 266, 1) });
+        StyleButton(liveBezelButton, "Moldura lateral", 15, 508, 266, 34, Card);
         liveBezelButton.AccessibleName = "Selecionar moldura lateral";
-        liveBezelButton.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+        liveBezelButton.Font = new Font("Segoe UI", 10);
         liveBezelMenu.Renderer = new ToolStripProfessionalRenderer(new LauncherMenuColors());
         liveBezelMenu.ForeColor = Color.White;
         liveBezelButton.Click += delegate {
@@ -2019,14 +2301,15 @@ sealed partial class Launcher : Form
         };
         livePanel.Controls.Add(liveBezelButton);
         UpdateLiveBezelLabel();
-        livePanel.AutoScrollMinSize = new Size(0, D(579));
+        livePanel.AutoScrollMinSize = new Size(0, D(554));
         foreach (Control control in livePanel.Controls) FitText(control, MenuFont);
         liveStatus.AutoEllipsis = true;
         Controls.Add(livePanel);
         livePanel.Hide();
-        StyleButton(overlayButton, "Painel", 0, 0, 97, 36, Card);
+        StyleButton(overlayButton, "Painel", 0, 0, 75, 35, Card);
+        overlayButton.Font = new Font("Segoe UI", 10);
         overlayButton.Click += delegate { ToggleLivePanel(); };
-        Controls.Add(overlayButton);
+        gameToolbar.Controls.Add(overlayButton);
         overlayButton.Hide();
         overlayTimer.Tick += delegate {
             CheckIdleChrome();
@@ -2055,68 +2338,211 @@ sealed partial class Launcher : Form
                     data = data.Substring(0, drawStart);
                 }
                 UpdateFpsBadge(data);
-                var aspectMatch = Regex.Match(data, @" fps - (4:3|16:9|fill) - ");
+                var aspectMatch = Regex.Match(data, @" fps - (4:3|16:9|fill|21:9) - ");
                 if (aspectMatch.Success)
                 {
                     string ratio = aspectMatch.Groups[1].Value;
-                    int actual = ratio == "4:3" ? 0 : ratio == "16:9" ? 1 : 2;
+                    int actual = ratio == "4:3" ? 0 : ratio == "16:9" ? 1 : ratio == "21:9" ? 3 : 2;
                     if (sessionAspect != actual)
                     {
                         sessionAspect = actual;
+                        RefreshLiveAspect();
                         LayoutGame();
                     }
                 }
                 string summary = DescribeSession(data);
-                liveStatus.Text = summary;
-                string details = reason.Length == 0 ? liveStatus.Text : liveStatus.Text + "\n" + reason;
+                string notice = TranslateSessionNotice(data);
+                liveStatus.Text = notice.Length == 0 ? summary : notice;
+                string details = notice.Length == 0 ? summary : summary + "\n" + notice;
+                if (reason.Length != 0) details += "\n" + Translate(reason);
                 if (tip.GetToolTip(liveStatus) != details) tip.SetToolTip(liveStatus, details);
             }
         };
     }
 
+    static string TranslateSessionNotice(string data)
+    {
+        string[] parts = data.Split(new[] { " - " }, 7, StringSplitOptions.None);
+        if (parts.Length < 7) return "";
+        string notice = parts[6];
+        if (notice == "save states are not available (see the log)") return Translate("Estados rápidos indisponíveis. Consulte o log.");
+        if (notice.StartsWith("save failed:", StringComparison.Ordinal)) return Translate("Não foi possível salvar o estado. Consulte o log.");
+        var slot = Regex.Match(notice, @"^(?:(saved slot|loaded slot|cannot load slot) (\d+)|slot (\d+) is empty)");
+        if (slot.Success)
+        {
+            string action = slot.Groups[1].Value;
+            string template = action == "saved slot" ? "Estado {0} salvo."
+                : action == "loaded slot" ? "Estado {0} carregado."
+                : action == "cannot load slot" ? "Não foi possível carregar o estado {0}. Consulte o log."
+                : "O estado {0} está vazio.";
+            return String.Format(Translate(template), slot.Groups[2].Success ? slot.Groups[2].Value : slot.Groups[3].Value);
+        }
+        if (notice == "RetroAchievements: falha no login") return "RetroAchievements: " + Translate("Falha no login.");
+        if (notice == "RetroAchievements: falha ao carregar conquistas") return "RetroAchievements: " + Translate("Falha ao carregar conquistas.");
+        if (notice == "RetroAchievements: falha na sincronização") return "RetroAchievements: " + Translate("Falha na sincronização.");
+        return "";
+    }
+
     static string DescribeSession(string data)
     {
         string[] parts = data.Split(new[] { " - " }, StringSplitOptions.None);
-        if (parts.Length < 4) return "Aguardando o jogo";
-        string ratio = parts[1] == "fill" ? "Tela preenchida" : parts[1];
+        if (parts.Length < 4) return Translate("Aguardando o jogo");
+        string ratio = parts[1] == "fill" ? Translate("Tela preenchida") : parts[1];
         return ratio + " · " + parts[2].Split(' ')[0].Replace("x", "×") + " · " + parts[3].Replace("slot", "Slot");
     }
 
     Control PanelPlate(string text, int y, int width, int height, int fontSize, Color accent)
     {
-        var label = LabelAt(text, 16, y, width, height, fontSize, Color.White, true);
-        label.Padding = new Padding(9, 0, 0, 0);
-        label.BackColor = Color.FromArgb(40, 44, 51);
+        var label = LabelAt(text, 15, y, width, height, fontSize, Color.White, true);
+        label.BackColor = Color.Transparent;
+        if (accent.IsEmpty) return label;
+        label.ForeColor = accent;
+        label.Padding = new Padding(0, 5, 0, 0);
         label.Paint += delegate(object sender, PaintEventArgs e) {
-            using (var edge = new Pen(Color.FromArgb(113, 121, 133)))
-                e.Graphics.DrawRectangle(edge, 0, 0, label.Width - 1, label.Height - 1);
-            using (var stripe = new SolidBrush(accent)) e.Graphics.FillRectangle(stripe, 0, 1, 3, label.Height - 2);
-            using (var stripe = new Pen(Color.FromArgb(145, accent))) e.Graphics.DrawLine(stripe, 3, 0, label.Width - 1, 0);
+            using (var edge = new Pen(Color.FromArgb(89, 100, 118)))
+                e.Graphics.DrawLine(edge, 0, 0, label.Width - 1, 0);
         };
         return label;
     }
 
-    sealed class CompactCarbonPanel : Panel
+    static readonly Color RaceBlue = Color.FromArgb(44, 130, 239);
+    static readonly Color OverlayTop = Color.FromArgb(36, 41, 52);
+    static readonly Color OverlayBottom = Color.FromArgb(10, 13, 21);
+
+    static GraphicsPath RaceOutline(Rectangle area, int cut)
     {
-        public CompactCarbonPanel() { DoubleBuffered = true; }
+        var path = new GraphicsPath();
+        path.AddPolygon(new[] {
+            new Point(area.Left + cut, area.Top), new Point(area.Right - cut, area.Top),
+            new Point(area.Right, area.Top + cut), new Point(area.Right, area.Bottom - cut),
+            new Point(area.Right - cut, area.Bottom), new Point(area.Left + cut, area.Bottom),
+            new Point(area.Left, area.Bottom - cut), new Point(area.Left, area.Top + cut)
+        });
+        return path;
+    }
+
+    sealed class ClassicOverlayPanel : Panel
+    {
+        public ClassicOverlayPanel() { DoubleBuffered = true; }
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             var area = ClientRectangle;
             if (area.Width < 2 || area.Height < 2) return;
-            using (var weave = new HatchBrush(HatchStyle.DarkDownwardDiagonal,
-                Color.FromArgb(23, 26, 32), Color.FromArgb(11, 13, 17)))
-                e.Graphics.FillRectangle(weave, e.ClipRectangle);
-            using (var border = new Pen(Color.FromArgb(115, 122, 134)))
+            FillVertical(e.Graphics, area, 0f, OverlayTop, 1f, OverlayBottom);
+            using (var border = new Pen(Color.FromArgb(62, 72, 91)))
                 e.Graphics.DrawRectangle(border, 0, 0, area.Width - 1, area.Height - 1);
         }
+    }
+
+    sealed class RaceDivider : Control
+    {
+        public RaceDivider() { BackColor = Color.FromArgb(89, 100, 118); }
+    }
+
+    sealed class GameVolumeSlider : Control
+    {
+        int value = 100;
+        public event EventHandler ValueChanged;
+
+        public GameVolumeSlider()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.SupportsTransparentBackColor | ControlStyles.Selectable, true);
+            BackColor = Color.Transparent;
+            AccessibleRole = AccessibleRole.Slider;
+            TabStop = true;
+        }
+
+        public int Value
+        {
+            get { return value; }
+            set
+            {
+                int next = Math.Max(0, Math.Min(100, value));
+                if (this.value == next) return;
+                this.value = next;
+                Invalidate();
+                if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+            }
+        }
+
+        protected override bool IsInputKey(Keys key)
+        {
+            return key == Keys.Left || key == Keys.Right || key == Keys.Home || key == Keys.End ||
+                key == Keys.Up || key == Keys.Down || key == Keys.PageUp || key == Keys.PageDown || base.IsInputKey(key);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            switch (e.KeyCode)
+            {
+                case Keys.Left: case Keys.Down: Value -= 5; break;
+                case Keys.Right: case Keys.Up: Value += 5; break;
+                case Keys.PageDown: Value -= 10; break;
+                case Keys.PageUp: Value += 10; break;
+                case Keys.Home: Value = 0; break;
+                case Keys.End: Value = 100; break;
+                default: base.OnKeyDown(e); return;
+            }
+            e.Handled = true;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            Focus();
+            Capture = true;
+            SetPosition(e.X);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (Capture && e.Button == MouseButtons.Left) SetPosition(e.X);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            Capture = false;
+        }
+
+        void SetPosition(int x) { Value = Math.Max(0, x - 8) * 100 / Math.Max(1, Width - 16); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            int y = Height / 2, x = 8 + (Width - 16) * Value / 100;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var rail = new Pen(Color.FromArgb(72, 72, 72), 5))
+            using (var fill = new Pen(RaceBlue, 5))
+            {
+                rail.StartCap = rail.EndCap = fill.StartCap = fill.EndCap = LineCap.Round;
+                e.Graphics.DrawLine(rail, 8, y, Width - 8, y);
+                e.Graphics.DrawLine(fill, 8, y, x, y);
+            }
+            using (var knob = new SolidBrush(Color.FromArgb(245, 245, 245)))
+                e.Graphics.FillEllipse(knob, x - 6, y - 6, 12, 12);
+            if (Focused) ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle);
+        }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
     }
 
     void UpdateLiveBezelLabel()
     {
         bool on = sessionGt2 ? gt2Bezel != "" : bezelChoice.SelectedIndex > 0;
-        liveBezelButton.Text = on ? "Moldura lateral ✓" : "Moldura lateral";
-        tip.SetToolTip(liveBezelButton, (sessionGt2 ? TvBezelName(gt2Bezel) : bezelChoice.Text) + " · tela cheia em 4:3 ou 16:9");
+        liveBezelButton.Text = Translate("Moldura lateral");
+        liveBezelButton.CheckedIndicator = on;
+        liveBezelButton.Invalidate();
+        tip.SetToolTip(liveBezelButton, (sessionGt2 ? TvBezelName(gt2Bezel) : bezelChoice.Text) + " · " + Translate("4:3, 16:9 ou 21:9"));
+    }
+
+    void RefreshLiveAspect()
+    {
+        liveAspect.Text = Translate(LiveAspects[sessionAspect]);
+        liveAspect.AccessibleName = Translate("Proporção") + " · " + liveAspect.Text;
     }
 
     void FillBezelMenu(ToolStripItemCollection items)
@@ -2128,7 +2554,7 @@ sealed partial class Launcher : Form
             foreach (string key in TvBezelChoices(2))
             {
                 string chosen = key;
-                var option = new ToolStripMenuItem(TvBezelName(key)) { Checked = key == gt2Bezel, ForeColor = Color.White };
+                var option = new ToolStripMenuItem(Translate(TvBezelName(key))) { Checked = key == gt2Bezel, ForeColor = Color.White };
                 option.Click += delegate {
                     gt2Bezel = chosen;
                     SaveTvPreferences();
@@ -2144,7 +2570,7 @@ sealed partial class Launcher : Form
         for (int i = 0; i < bezelChoice.Items.Count; i++)
         {
             int index = i;
-            var option = new ToolStripMenuItem(bezelChoice.Items[i].ToString()) {
+            var option = new ToolStripMenuItem(Translate(bezelChoice.Items[i].ToString())) {
                 Checked = i == bezelChoice.SelectedIndex, ForeColor = Color.White
             };
             option.Click += delegate { bezelChoice.SelectedIndex = index; FocusGame(); };
@@ -2154,9 +2580,10 @@ sealed partial class Launcher : Form
 
     void LiveCommand(string title, int command, int x, int y, int width)
     {
-        var button = new LauncherButton { PanelMetal = true };
-        StyleButton(button, title, x, y, width, 33, Card);
-        button.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+        var button = new LauncherButton { RacePanel = true };
+        StyleButton(button, title, x, y, width, 34, Card);
+        localizedPanelLabels.Add(button, title);
+        button.Font = new Font("Segoe UI", 10);
         button.Click += delegate { SendGameCommand(command, 0); FocusGame(); };
         livePanel.Controls.Add(button);
     }
@@ -2178,7 +2605,7 @@ sealed partial class Launcher : Form
             scale.SelectedIndex = Array.IndexOf(InternalScales, 4);
             if (outputFilter.SelectedIndex == 2) outputFilter.SelectedIndex = 1;  // CAS era para o 8×; no 4× o FSR 1 é melhor
             SavePreferences();
-            status.Text = "O 8× ficou lento neste computador. A resolução interna passou para 4× com FSR 1.";
+            status.Text = Translate("O 8× ficou lento neste computador. A resolução interna passou para 4× com FSR 1.");
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -2396,6 +2823,11 @@ sealed partial class Launcher : Form
             }
             if ((pressed & PadDirections) != 0 && (padHeld & PadDirections) == 0) padRepeatAt = now + 400;
             padHeld = held;
+            if (discRegionController != null)
+            {
+                discRegionController(pressed);
+                return;
+            }
             PadCursor(pressed != 0);
             if (focusRing != null && focusRing[0].Visible && padLastInput != 0 && unchecked(now - padLastInput) > 400)
             {
@@ -2597,24 +3029,34 @@ sealed partial class Launcher : Form
         gameView.Paint += PaintClassicBezels;
         Controls.Add(gameView);
         gameView.Visible = false;
-        StyleButton(fullButton, "Tela cheia  F11", 0, 0, 154, 36, Card);
-        StyleButton(stopButton, "Fechar jogo", 0, 0, 135, 36, Card);
+        gameToolbar.BackColor = OverlayBottom;
+        Controls.Add(gameToolbar);
+        gameToolbar.Hide();
+        StyleButton(fullButton, "Tela cheia  F11", 354, 7, 136, 35, Card);
+        StyleButton(stopButton, "Fechar jogo", 497, 7, 100, 35, Card);
+        fullButton.Font = stopButton.Font = new Font("Segoe UI", 10);
         fullButton.Click += delegate { ToggleFullscreen(); };
         stopButton.Click += delegate { CloseGame(); };
-        Controls.Add(fullButton);
-        Controls.Add(stopButton);
+        gameToolbar.Controls.Add(fullButton);
+        gameToolbar.Controls.Add(stopButton);
         StyleLabel(gameNotice, "", 14, 11, 294, 36, 10, Muted, true);
         Controls.Add(gameNotice);
-        StyleButton(sessionMenu, "Menu  Esc", 0, 0, 117, 36, Card);
+        StyleButton(sessionMenu, "Menu  Esc", 251, 7, 96, 35, Card);
+        sessionMenu.Font = fullButton.Font;
         sessionMenu.Click += delegate { OpenSessionMenu(); };
-        Controls.Add(sessionMenu);
+        gameToolbar.Controls.Add(sessionMenu);
         sessionMenu.Hide();
         sessionActions.Renderer = new ToolStripProfessionalRenderer(new LauncherMenuColors());
         sessionActions.ForeColor = Color.White;
         // com o menu aberto, o controle navega nele e o jogo deixa de receber os comandos do controle
         sessionActions.Opened += delegate { SendGameCommand(18, 1); };
-        sessionActions.Closed += delegate { SendGameCommand(18, 0); };
-        sessionActions.Items.Add("Retomar jogo", null, delegate { sessionActions.Close(); FocusGame(); });
+        sessionActions.Closed += delegate {
+            SendGameCommand(18, 0);
+            BeginInvoke(new Action(delegate {
+                if (activeWindow != IntPtr.Zero && !sessionActions.Visible && !gameSettingsOpen) FocusGame();
+            }));
+        };
+        sessionActions.Items.Add("Retomar jogo", null, delegate { sessionActions.Close(); });
         sessionActions.Items.Add("Configurações", null, delegate { sessionActions.Close(); BeginInvoke(new Action(OpenGameSettings)); });
         sessionActions.Items.Add("Alternar painel lateral", null, delegate { ToggleLivePanel(); });
         sessionActions.Items.Add("Alternar tela cheia  (F11)", null, delegate { ToggleFullscreen(); });
@@ -2624,6 +3066,11 @@ sealed partial class Launcher : Form
         bezelMenu.DropDownOpening += delegate { FillBezelMenu(bezelMenu.DropDownItems); };
         sessionActions.Items.Add(bezelMenu);
         sessionActions.Items.Add("Fechar jogo e voltar ao launcher", null, delegate { CloseGame(); });
+        foreach (ToolStripItem item in sessionActions.Items) item.Tag = item.Text;
+        sessionActions.Opening += delegate {
+            foreach (ToolStripItem item in sessionActions.Items)
+                item.Text = Translate(item.Tag as string);
+        };
         BuildLivePanel();
         gameNotice.Hide();
         fullButton.Visible = stopButton.Visible = false;
@@ -2663,6 +3110,7 @@ sealed partial class Launcher : Form
         if (message.Msg == 0x8000 + 25)
         {
             // Select + Start abre ou fecha o menu da sessão.
+            if (gameSettingsOpen) return;
             bool open = !sessionActions.Visible;
             OpenSessionMenu();
             if (open && sessionActions.Visible) MenuNavigate(0);
@@ -2690,22 +3138,25 @@ sealed partial class Launcher : Form
         bool showLivePanel = overlayOpen && !(fullscreen && chromeHidden);
         int position = Math.Max(0, panelPosition.SelectedIndex);
         livePanel.Visible = showLivePanel;
+        overlayButton.Latched = showLivePanel;
+        overlayButton.Invalidate();
         overlayButton.Visible = !fullscreen;
+        gameToolbar.Visible = !fullscreen;
         // área do jogo; o painel ocupa uma coluna à direita ou à esquerda
         var area = fullscreen ? new Rectangle(0, top, width, height - top) : new Rectangle(D(12), top + D(58), Math.Max(1, width - D(24)), Math.Max(1, height - top - D(70)));
         if (showLivePanel)
         {
             // em tela cheia o botão de sessão fica no canto superior direito: o painel começa abaixo dele
             int panelTop = fullscreen ? top + D(58) : area.Top;
+            int panelHeight = Math.Max(1, Math.Min(D(610), area.Bottom - panelTop - (fullscreen ? D(12) : 0)));
             switch (position)
             {
                 case 1:
-                    livePanel.Bounds = new Rectangle(area.Left + (fullscreen ? D(10) : 0), panelTop, LivePanelWidth, Math.Max(1, area.Bottom - panelTop - (fullscreen ? D(12) : 0)));
+                    livePanel.Bounds = new Rectangle(area.Left + (fullscreen ? D(10) : 0), panelTop, LivePanelWidth, panelHeight);
                     area = Rectangle.FromLTRB(livePanel.Right + D(10), area.Top, area.Right, area.Bottom);
                     break;
                 default:
-                    livePanel.Bounds = new Rectangle(area.Right - LivePanelWidth - (fullscreen ? D(10) : 0), panelTop, LivePanelWidth,
-                        Math.Max(1, area.Bottom - panelTop - (fullscreen ? D(12) : 0)));
+                    livePanel.Bounds = new Rectangle(area.Right - LivePanelWidth - (fullscreen ? D(10) : 0), panelTop, LivePanelWidth, panelHeight);
                     area = Rectangle.FromLTRB(area.Left, area.Top, livePanel.Left - D(10), area.Bottom);
                     break;
             }
@@ -2714,18 +3165,25 @@ sealed partial class Launcher : Form
         if (fullscreen)
         {
             gameView.Bounds = new Rectangle(area.Left, area.Top, Math.Max(1, area.Width), Math.Max(1, area.Height));
-            sessionMenu.Location = new Point(width - D(129), top + D(12));
+            if (sessionMenu.Parent != this) Controls.Add(sessionMenu);
+            sessionMenu.Location = new Point(width - sessionMenu.Width - 12, top + D(12));
             sessionMenu.Visible = !chromeHidden;
             sessionMenu.BringToFront();
         }
         else
         {
             gameView.Bounds = new Rectangle(area.Left, area.Top, Math.Max(1, area.Width), Math.Max(1, area.Height));
+            if (sessionMenu.Parent != gameToolbar) gameToolbar.Controls.Add(sessionMenu);
+            int toolbarWidth = Math.Max(1, Math.Min(728, width - 24));
+            gameToolbar.Bounds = new Rectangle(Math.Max(0, width - toolbarWidth - 12), top + D(5), toolbarWidth, 49);
+            gameToolbar.BringToFront();
             sessionMenu.Visible = true;
-            stopButton.Location = new Point(width - D(147), top + D(11));
-            fullButton.Location = new Point(width - D(311), top + D(11));
-            sessionMenu.Location = new Point(width - D(438), top + D(11));
-            overlayButton.Location = new Point(width - D(545), top + D(11));
+            int buttonWidth = (toolbarWidth - 12) / 4;
+            overlayButton.Bounds = new Rectangle(2, 3, buttonWidth, 43);
+            sessionMenu.Bounds = new Rectangle(4 + buttonWidth, 3, buttonWidth, 43);
+            fullButton.Bounds = new Rectangle(6 + 2 * buttonWidth, 3, buttonWidth, 43);
+            stopButton.Bounds = new Rectangle(8 + 3 * buttonWidth, 3, toolbarWidth - 10 - 3 * buttonWidth, 43);
+            gameNotice.Width = Math.Max(1, Math.Min(294, gameToolbar.Left - gameNotice.Left - 8));
             gameNotice.Top = top + D(11);
         }
         gameViewport = Rectangle.Empty;
@@ -2735,10 +3193,9 @@ sealed partial class Launcher : Form
             if (UseClassicBezels)
             {
                 // Keep the artwork in the unused columns and leave the game image at its original ratio.
-                bool widescreen = sessionAspect == 1;
-                int ratioWidth = widescreen ? 16 : 4;
-                int ratioHeight = widescreen ? 9 : 3;
-                int maxWidth = widescreen ? output.Width - 2 * (output.Width / 12) : output.Width;
+                int ratioWidth = sessionAspect == 3 ? 21 : sessionAspect == 1 ? 16 : 4;
+                int ratioHeight = sessionAspect == 0 ? 3 : 9;
+                int maxWidth = Math.Max(1, output.Width - 2 * (output.Width / 12));
                 int gameHeight = Math.Max(1, Math.Min(output.Height, maxWidth * ratioHeight / ratioWidth));
                 output = new Size(Math.Min(maxWidth, Math.Max(1, gameHeight * ratioWidth / ratioHeight)), gameHeight);
             }
@@ -2752,7 +3209,7 @@ sealed partial class Launcher : Form
     }
 
     // No GT2 vale a moldura escolhida para o GT2 (Configurações → Moldura, com L2/R2), não a do GT1.
-    bool UseClassicBezels { get { return fullscreen && sessionAspect < 2 && (sessionGt2 ? gt2Bezel != "" :
+    bool UseClassicBezels { get { return sessionAspect != 2 && (sessionGt2 ? gt2Bezel != "" :
         ((bezelChoice.SelectedIndex >= 1 && bezelChoice.SelectedIndex < FirstImportedBezel) || bezelArtwork != null)); } }
 
     void PaintClassicBezels(object sender, PaintEventArgs e)
@@ -2888,13 +3345,13 @@ sealed partial class Launcher : Form
     // configurações novas, continuando de onde parou.
     internal bool gameSettingsOpen;
     string gameSettingsBefore;
-    bool sessionGt2;
+    bool sessionGt2, sessionPal;
     string sessionFolder;
     bool relaunchAfterGame, relaunchFromState, relaunchFullscreen, resumeNext;
 
     string SessionSignature()
     {
-        return GameOptions(sessionGt2) + "|" + EffectiveRenderDriver() + "|" + (videoAdapter.SelectedIndex > 0 ? videoAdapter.Text : "") + "|" + SelectedRuntime();
+        return GameOptions(sessionGt2, sessionPal) + "|" + EffectiveRenderDriver() + "|" + (videoAdapter.SelectedIndex > 0 ? videoAdapter.Text : "") + "|" + (sessionPal || (sessionGt2 && gt2DrawDistance) ? UnifiedRuntime : SelectedRuntime());
     }
 
     void OpenGameSettings()
@@ -2953,7 +3410,7 @@ sealed partial class Launcher : Form
             FocusGame();
             return;
         }
-        gameNotice.Text = "Aplicando as configurações…";
+        gameNotice.Text = Translate("Aplicando as configurações…");
         gameNotice.Show();
         gameNotice.BringToFront();
         DateTime before = NewestResumeState();
@@ -3013,8 +3470,9 @@ sealed partial class Launcher : Form
         foreach (Control c in Controls) c.Hide();
         overlayOpen = showOverlayAtStartup.Checked;
         sessionAspect = aspect.SelectedIndex;
+        RefreshLiveAspect();
         volume.Value = defaultVolume.Value;
-        liveStatus.Text = "Aguardando o jogo";
+        liveStatus.Text = Translate("Aguardando o jogo");
         gameNotice.Text = status.Text;
         gameNotice.Show();
         gameView.Show();
@@ -3048,6 +3506,7 @@ sealed partial class Launcher : Form
         sessionMenu.Hide();
         overlayButton.Hide();
         livePanel.Hide();
+        gameToolbar.Hide();
         MinimumSize = DashboardMinimum;
         dashboard.Show();
         PerformLayout();
@@ -3057,16 +3516,16 @@ sealed partial class Launcher : Form
 
     void DescribeDevices()
     {
-        string first = deviceNames.Length > 0 ? deviceNames[0] : "Teclado";
-        string second = !enablePlayerTwo.Checked ? "Desativado"
-            : deviceNames.Length > 1 ? deviceNames[1] : "Aguardando controle";
-        devices.Text = "Jogador 1 · " + first + "\nJogador 2 · " + second;
+        string first = deviceNames.Length > 0 ? deviceNames[0] : Translate("Teclado");
+        string second = !enablePlayerTwo.Checked ? Translate("Desativado")
+            : deviceNames.Length > 1 ? deviceNames[1] : Translate("Aguardando controle");
+        devices.Text = Translate("Jogador 1") + " · " + first + "\n" + Translate("Jogador 2") + " · " + second;
         tip.SetToolTip(devices, devices.Text);
     }
 
     async Task ListDevices()
     {
-        devices.Text = "Procurando controles…";
+        devices.Text = Translate("Procurando controles…");
         try
         {
             string[] names = await Task.Run(() => {
@@ -3090,7 +3549,7 @@ sealed partial class Launcher : Form
             deviceNames = names;
             DescribeDevices();
         }
-        catch (Exception) { devices.Text = "Não foi possível consultar os controles agora."; }
+        catch (Exception) { devices.Text = Translate("Não foi possível consultar os controles agora."); }
     }
 
     static byte[] ReadUserSector(BinaryReader reader, long sector)
@@ -3104,7 +3563,12 @@ sealed partial class Launcher : Form
     sealed class LauncherButton : Button
     {
         public bool Navigation { get; set; }
-        public bool PanelMetal { get; set; }
+        public bool RacePanel { get; set; }
+        public bool Latched { get; set; }
+        public bool CheckIndicator { get; set; }
+        public bool CheckedIndicator { get; set; }
+        public string Keycap { get; set; }
+        public string SplitLabel { get; set; }
 
         bool hovered;
         bool pressed;
@@ -3152,18 +3616,9 @@ sealed partial class Launcher : Form
                 return;
             }
 
-            if (PanelMetal)
+            if (RacePanel)
             {
-                bool active = Enabled && (hovered || Focused || pressed);
-                using (var metal = new LinearGradientBrush(bounds,
-                    active ? Color.FromArgb(46, 63, 84) : Color.FromArgb(49, 53, 61),
-                    Color.FromArgb(13, 16, 21), 90f))
-                    g.FillRectangle(metal, bounds);
-                using (var edge = new Pen(active ? PoleBlue : Color.FromArgb(139, 147, 160)))
-                    g.DrawRectangle(edge, bounds);
-                TextRenderer.DrawText(g, Text, Font, bounds, Enabled ? Color.White : Muted,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                PaintRaceButton(g, bounds);
                 return;
             }
 
@@ -3179,6 +3634,82 @@ sealed partial class Launcher : Form
             TextRenderer.DrawText(g, Text, Font, bounds, Enabled ? Color.White : Color.FromArgb(135, 148, 168),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+        }
+
+        void PaintRaceButton(Graphics g, Rectangle bounds)
+        {
+            bool active = Enabled && (hovered || Focused || pressed);
+            Color top = active || Latched ? Color.FromArgb(44, 55, 74) : Color.FromArgb(39, 45, 57);
+            Color bottom = Color.FromArgb(24, 29, 40);
+            Color edge = active ? Color.FromArgb(110, 131, 161) : Color.FromArgb(80, 91, 109);
+            Color text = Enabled ? Color.FromArgb(245, 245, 245) : Color.FromArgb(153, 153, 153);
+            const TextFormatFlags row = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+            if (!CheckIndicator || active)
+            {
+                using (var wash = new LinearGradientBrush(bounds, top, bottom, 90f))
+                using (var stroke = new Pen(edge))
+                {
+                    g.FillRectangle(wash, bounds);
+                    g.DrawRectangle(stroke, bounds);
+                }
+                if (Latched)
+                    using (var indicator = new SolidBrush(RaceBlue))
+                        g.FillRectangle(indicator, bounds.Left + 1, bounds.Bottom - 3, bounds.Width - 1, 3);
+            }
+            if (CheckIndicator)
+            {
+                var box = new Rectangle(bounds.Left + 2, bounds.Top + (bounds.Height - 18) / 2, 18, 18);
+                using (var outline = RaceOutline(box, 3))
+                using (var fill = new SolidBrush(CheckedIndicator ? RaceBlue : Color.FromArgb(31, 31, 31)))
+                using (var stroke = new Pen(CheckedIndicator ? RaceBlue : edge))
+                {
+                    g.FillPath(fill, outline);
+                    g.DrawPath(stroke, outline);
+                }
+                if (CheckedIndicator)
+                    TextRenderer.DrawText(g, "✓", Font, box, Color.White, row | TextFormatFlags.HorizontalCenter);
+                TextRenderer.DrawText(g, Text, Font, Rectangle.FromLTRB(box.Right + 10, bounds.Top, bounds.Right - 5, bounds.Bottom), text, row);
+                return;
+            }
+            if (SplitLabel != null)
+            {
+                var right = Rectangle.FromLTRB(bounds.Left + bounds.Width / 2, bounds.Top, bounds.Right - 39, bounds.Bottom);
+                var left = Rectangle.FromLTRB(bounds.Left + 10, bounds.Top, right.Left, bounds.Bottom);
+                TextRenderer.DrawText(g, Translate(SplitLabel), Font, left, text, row);
+                TextRenderer.DrawText(g, Text, Font, right, text, row | TextFormatFlags.Right);
+                using (var chevron = new Pen(text, 1.7f))
+                {
+                    int x = bounds.Right - 16, y = bounds.Top + bounds.Height / 2;
+                    g.DrawLines(chevron, new[] { new Point(x - 4, y - 2), new Point(x, y + 2), new Point(x + 4, y - 2) });
+                }
+                return;
+            }
+            if (Keycap != null)
+            {
+                string label = Text.EndsWith(Keycap, StringComparison.OrdinalIgnoreCase) ?
+                    Text.Substring(0, Text.Length - Keycap.Length).TrimEnd(' ', '(') : Text;
+                int capWidth = TextRenderer.MeasureText(Keycap, Font, Size.Empty, TextFormatFlags.NoPadding).Width + 8;
+                int textWidth = TextRenderer.MeasureText(g, label, Font, new Size(4096, bounds.Height),
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width;
+                int labelWidth = Math.Min(bounds.Width - capWidth - 12, textWidth + 4);
+                int start = bounds.Left + (bounds.Width - labelWidth - capWidth - 6) / 2;
+                var cap = new Rectangle(start + labelWidth + 6, bounds.Top + (bounds.Height - 20) / 2, capWidth, 20);
+                var labelArea = new Rectangle(start, bounds.Top, labelWidth, bounds.Height);
+                const TextFormatFlags keyLabel = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+                if (textWidth + 4 > labelWidth)
+                {
+                    using (var compact = new Font(Font.FontFamily, Math.Max(7, Font.SizeInPoints * (labelWidth - 2) / textWidth), Font.Style))
+                        TextRenderer.DrawText(g, label, compact, labelArea, text, keyLabel);
+                }
+                else TextRenderer.DrawText(g, label, Font, labelArea, text, keyLabel);
+                using (var outline = RaceOutline(cap, 3))
+                using (var stroke = new Pen(Color.FromArgb(175, 175, 175))) g.DrawPath(stroke, outline);
+                TextRenderer.DrawText(g, Keycap, Font, cap, text, row | TextFormatFlags.HorizontalCenter);
+                return;
+            }
+            TextRenderer.DrawText(g, Text, Font, bounds, text, row | TextFormatFlags.HorizontalCenter);
         }
     }
 
@@ -3222,77 +3753,6 @@ sealed partial class Launcher : Form
             return BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "");
     }
 
-    static string verifiedChdHash;
-    static long verifiedLength, verifiedTime;
-    static bool IsValidInstalledChd()
-    {
-        var info = new FileInfo(InstalledChd);
-        if (!info.Exists) return false;
-        if (verifiedChdHash != null && info.Length == verifiedLength &&
-            info.LastWriteTimeUtc.Ticks == verifiedTime) return true;
-        // Recognize the reference image and other encodings checked during installation.
-        string hash = HashFile(InstalledChd);
-        if (hash != "BBC5809CC71447954556F4A5E33F143B733C91A124B2B844B585A8C491136269" &&
-            hash != "71F69EF8188D3D4D105402A9646C0B7F6933F0F394B965F79B117B37D35A8172")
-        {
-            if (!File.Exists(ChdTool)) return false;
-            // Validate other CHD encodings once per launcher session.
-            string staging = Path.Combine(ExtractFolder, Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(staging);
-            try
-            {
-                string cue = Path.Combine(staging, "disc.cue");
-                ExtractChd(InstalledChd, cue, Path.Combine(staging, "disc.bin"));
-                CheckBuild(ResolveBin(cue));
-                
-            }
-            catch (IOException) { return false; }
-            finally { try { Directory.Delete(staging, true); } catch (IOException) { } }
-        }
-        verifiedChdHash = hash;
-        verifiedLength = info.Length;
-        verifiedTime = info.LastWriteTimeUtc.Ticks;
-        return true;
-    }
-
-    static string CheckBuild(string path)
-    {
-        using (var reader = new BinaryReader(File.OpenRead(path)))
-        {
-            var volume = ReadUserSector(reader, 16);
-            if (volume[0] != 1 || Encoding.ASCII.GetString(volume, 1, 5) != "CD001")
-                throw new IOException("Não encontrei um volume PlayStation na imagem.");
-            var system = FindDiscFile(reader, volume, "SYSTEM.CNF");
-            var config = Encoding.ASCII.GetString(ReadUserSector(reader, system.Item1));
-            var match = Regex.Match(config, @"(?im)^[ \t]*BOOT[ \t]*=[^\r\n]*?\b(SCUS|SCES|SCPS)[_\-](\d{3})\.(\d{2})\b");
-            if (!match.Success) throw new IOException("Não encontrei o código de inicialização no SYSTEM.CNF.");
-            string serial = match.Groups[1].Value.ToUpperInvariant() + "-" + match.Groups[2].Value + match.Groups[3].Value;
-            if (serial != "SCUS-94194")
-            {
-                throw new IOException("Esta instalação aceita apenas Gran Turismo USA Rev 1 (SCUS-94194).");
-            }
-
-            var executable = FindDiscFile(reader, volume, "SCUS_941.94");
-            const uint expectedSize = 141312;
-            const string expectedHash = "92ED13CEA4096BC1EACFE26A20B3E6D6F22DC5AE909F13DA75D9EDA46949691B";
-            if (executable.Item2 == expectedSize)
-            {
-                var data = new byte[expectedSize];
-                for (int offset = 0; offset < data.Length; offset += 2048)
-                {
-                    var sector = ReadUserSector(reader, (long)executable.Item1 + offset / 2048);
-                    Buffer.BlockCopy(sector, 0, data, offset, Math.Min(2048, data.Length - offset));
-                }
-                using (var sha = System.Security.Cryptography.SHA256.Create())
-                {
-                    if (BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "") == expectedHash)
-                        return serial;
-                }
-            }
-            throw new IOException("SCUS-94194 identificado, mas o executável é de outra revisão ou foi modificado. Este build aceita a USA Rev 1.");
-        }
-    }
-
     void BuildCards()
     {
         var card = Tile(pages[5], "Memory Card", 0, 0, 936, 250);
@@ -3324,6 +3784,18 @@ sealed partial class Launcher : Form
         states.Controls.Add(refresh);
     }
 
+    static string GameSessionFolder(int gt2Disc, bool pal)
+    {
+        string folder = gt2Disc < 0 ? Gt1DataFolder
+            : Path.Combine(DataFolder, "gt2", gt2Disc == 0 ? "arcade" : "simulation");
+        return pal ? Path.Combine(folder, "pal") : folder;
+    }
+
+    static bool IsStateDirectory(string folder)
+    {
+        return Directory.Exists(folder) && (File.GetAttributes(folder) & FileAttributes.ReparsePoint) == 0;
+    }
+
     void RefreshSavedStates()
     {
         savedStates.BeginUpdate();
@@ -3332,19 +3804,21 @@ sealed partial class Launcher : Form
             savedStatePaths.Clear();
             savedStates.Items.Clear();
             ShowStatePreview();
-            if (Directory.Exists(Gt1DataFolder))
+            for (int disc = -1; disc < 2; disc++)
             {
-                foreach (string folder in Directory.GetDirectories(Gt1DataFolder, "states*").OrderBy(x => x))
+                string game = disc < 0 ? "GT1" : "GT2 " + Translate(disc == 0 ? "Arcade" : "Simulação");
+                foreach (bool pal in new[] { false, true })
                 {
-                    if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) continue;
-                    string name = Path.GetFileName(folder);
-                    if (name == (raToken == null ? "states-unified-v2" : "states-achievements") + RuntimeSuffix)
+                    string root = GameSessionFolder(disc, pal);
+                    if (!IsStateDirectory(GameSessionFolder(disc, false)) || !IsStateDirectory(root)) continue;
+                    string edition = game + (pal ? " · PAL" : " · USA");
+                    foreach (string folder in Directory.GetDirectories(root, "states*").OrderBy(x => x))
                     {
-                        AddSavedStates(Path.Combine(folder, "standard"), "Estado");
-                    }
-                    else
-                    {
-                        AddSavedStates(folder, name);
+                        if (!IsStateDirectory(folder)) continue;
+                        string profile = edition + " · " + Path.GetFileName(folder);
+                        AddSavedStates(folder, profile);
+                        AddSavedStates(Path.Combine(folder, "standard"), profile);
+                        AddSavedStates(Path.Combine(folder, "practice"), profile + " · " + Translate("Treino"));
                     }
                 }
             }
@@ -3357,7 +3831,7 @@ sealed partial class Launcher : Form
 
     void AddSavedStates(string folder, string profile)
     {
-        if (!Directory.Exists(folder)) return;
+        if (!IsStateDirectory(folder)) return;
         foreach (string path in Directory.GetFiles(folder, "slot*.gtss").OrderBy(x => x))
         {
             if (Path.GetFileName(path) == "slot99.gtss") continue;  // ponto de retomada das configurações no jogo
@@ -3410,6 +3884,11 @@ sealed partial class Launcher : Form
 
     protected override void Dispose(bool disposing)
     {
+        if (disposing && !IsDisposed)
+        {
+            FlushPendingPreferences();
+            preferenceWriteTimer.Dispose();
+        }
         base.Dispose(disposing);
         if (disposing)
         {

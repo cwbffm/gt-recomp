@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
@@ -14,7 +14,11 @@ using System.Windows.Forms;
 sealed partial class Launcher
 {
     static string raUser, raToken;
-    static readonly HttpClient raHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20) };
+    const int RaReplyLimit = 8 * 1024 * 1024;
+    static readonly HttpClient raHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) {
+        Timeout = TimeSpan.FromSeconds(20),
+        MaxResponseContentBufferSize = RaReplyLimit
+    };
     readonly Dictionary<int,List<TvRow>> raLists = new Dictionary<int,List<TvRow>>();
     readonly Dictionary<int,string> raStatus = new Dictionary<int,string>();
     readonly HashSet<int> raPending = new HashSet<int>();
@@ -28,15 +32,21 @@ sealed partial class Launcher
             Disposed += delegate { raNotice.Dispose(); };
         }
         string title;
-        raNotice.ShowBalloonTip(3500, "RetroAchievements", raTitles.TryGetValue(id, out title) ? title : "Conquista desbloqueada", ToolTipIcon.Info);
+        string[] localized;
+        if (uiLanguage == 0 && raPortuguese.TryGetValue(id, out localized)) title = localized[5];
+        else if (!raTitles.TryGetValue(id, out title)) title = Translate("Conquista desbloqueada");
+        raNotice.ShowBalloonTip(3500, "RetroAchievements", title, ToolTipIcon.Info);
     }
     int raGeneration;
     static string RaAccount { get { return Path.Combine(DataFolder,"retroachievements.account"); } }
+    static string RaSignOutMarker { get { return RaAccount + ".signed-out"; } }
 
     void LoadAchievementAccount()
     {
-        if (!File.Exists(RaAccount)) return;
         try {
+            try { File.GetAttributes(RaSignOutMarker); return; }
+            catch (FileNotFoundException) { }
+            if (!File.Exists(RaAccount)) return;
             string[] account = Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(RaAccount),null,DataProtectionScope.CurrentUser)).Split('\n');
             if (account.Length == 2 && account.All(v => v.Length > 0)) { raUser = account[0]; raToken = account[1]; }
         } catch (CryptographicException) { } catch (IOException) { } catch (UnauthorizedAccessException) { }
@@ -50,7 +60,7 @@ sealed partial class Launcher
             req.Headers.UserAgent.ParseAdd("GTRecomp/1.0");
             req.Content = new FormUrlEncodedContent(args);
             using(var reply = await raHttp.SendAsync(req)) {
-                var json = new JavaScriptSerializer {MaxJsonLength=8388608}.Deserialize<Dictionary<string,object>>(await reply.Content.ReadAsStringAsync());
+                var json = new JavaScriptSerializer {MaxJsonLength=RaReplyLimit}.Deserialize<Dictionary<string,object>>(await reply.Content.ReadAsStringAsync());
                 if (!reply.IsSuccessStatusCode || json == null || !json.ContainsKey("Success") || !Equals(json["Success"],true))
                     throw new InvalidOperationException(json != null && json.ContainsKey("Error") ? Convert.ToString(json["Error"]) : "Serviço indisponível.");
                 return json;
@@ -64,6 +74,7 @@ sealed partial class Launcher
 
     void LoadAchievementArt()
     {
+        if (raBadges != null) return;
         var assembly = typeof(Launcher).Assembly;
         using (var text = new StreamReader(assembly.GetManifestResourceStream("GT.Achievements.pt-BR"), Encoding.UTF8))
         {
@@ -73,7 +84,7 @@ sealed partial class Launcher
                 string[] fields = line.Split('\t');
                 int id = Int32.Parse(fields[1]);
                 raPortuguese.Add(id, fields);
-                raTitles[id] = fields[5];
+                raTitles[id] = fields[3];
             }
         }
         raBadges = new System.Resources.ResourceSet(assembly.GetManifestResourceStream("GT.Achievements.Badges"));
@@ -99,9 +110,9 @@ sealed partial class Launcher
 
     async Task ConnectAchievements(string user, string password, Control editor, Action<string,bool> report, Action<bool> busy, int game)
     {
-        if (user.Length == 0 || password.Length == 0) { report("Preencha o usuário e a senha.", true); return; }
+        if (user.Length == 0 || password.Length == 0) { report(Translate("Preencha o usuário e a senha."), true); return; }
         busy(true);
-        report("Conectando ao RetroAchievements…", false);
+        report(Translate("Conectando ao RetroAchievements…"), false);
         try
         {
             var result = await RaRequest("r","login2","u",user,"p",password);
@@ -110,6 +121,7 @@ sealed partial class Launcher
             if (String.IsNullOrEmpty(name) || String.IsNullOrEmpty(token)) throw new InvalidDataException();
             Directory.CreateDirectory(DataFolder);
             WriteAtomic(RaAccount, ProtectedData.Protect(Encoding.UTF8.GetBytes(name+"\n"+token),null,DataProtectionScope.CurrentUser));
+            File.Delete(RaSignOutMarker);
             raUser = name; raToken = token;
             tv.CloseLogin();
             tv.Rebuild(true);
@@ -118,9 +130,9 @@ sealed partial class Launcher
         catch (Exception ex)
         {
             if (editor.IsDisposed) return;
-            report(ex is InvalidOperationException ? "Login recusado. Confira o usuário e a senha." :
+            report(Translate(ex is InvalidOperationException ? "Login recusado. Confira o usuário e a senha." :
                 ex is IOException || ex is UnauthorizedAccessException || ex is CryptographicException ?
-                    "Falha ao salvar a sessão neste computador." : "Falha na conexão. Verifique a internet e tente de novo.", true);
+                    "Falha ao salvar a sessão neste computador." : "Falha na conexão. Verifique a internet e tente de novo."), true);
             busy(false);
         }
     }
@@ -128,9 +140,10 @@ sealed partial class Launcher
     async void FetchAchievements(int game)
     {
         if(raToken==null || !raPending.Add(game)) return;
+        LoadAchievementArt();
         int generation=raGeneration;
         string id=game==1 ? "11320":"11278";
-        raStatus[game]="Atualizando…";
+        raStatus[game]=Translate("Atualizando…");
         try {
             var sets=RaRequest("r","achievementsets","u",raUser,"t",raToken,"g",id,"v","2");
             var unlocked=RaRequest("r","unlocks","u",raUser,"t",raToken,"g",id,"h","0");
@@ -146,14 +159,14 @@ sealed partial class Launcher
                     if (idAchievement == 101000001) continue; // aviso de compatibilidade do cliente
                     bool done=earned.Contains(idAchievement); if(done) count++;
                     string description=Convert.ToString(a["Description"]), title=Convert.ToString(a["Title"]);
+                    raTitles[idAchievement] = title;
                     string[] translation;
-                    if (raPortuguese.TryGetValue(idAchievement, out translation))
+                    if (uiLanguage == 0 && raPortuguese.TryGetValue(idAchievement, out translation))
                     {
                         title = translation[5];
                         description = translation[6];
                     }
-                    raTitles[idAchievement]=title;
-                    string value=(done?"Obtida":"Bloqueada")+" · "+a["Points"]+" pts";
+                    string value=Translate(done?"Obtida":"Bloqueada")+" · "+a["Points"]+" pts";
                     var row = TvAction(title,value,null,description,null);
                     object badge;
                     if (a.TryGetValue("BadgeName", out badge))
@@ -161,8 +174,8 @@ sealed partial class Launcher
                     list.Add(row);
                 }
             }
-            raLists[game]=list; raStatus[game]=count+" de "+list.Count;
-        } catch(Exception) { if(generation==raGeneration) raStatus[game]="Falha na consulta · tente atualizar"; }
+            raLists[game]=list; raStatus[game]=count+" "+Translate("de")+" "+list.Count;
+        } catch(Exception) { if(generation==raGeneration) raStatus[game]=Translate("Falha na consulta · tente atualizar"); }
         finally { if(generation==raGeneration){raPending.Remove(game); if(!IsDisposed && tv.Visible) tv.Rebuild(false);} }
     }
 
@@ -171,27 +184,60 @@ sealed partial class Launcher
     {
         var list = raPortuguese.Values.Where(f => f[0] == (game == 1 ? "1" : "2")).ToList();
         if (list.Count == 0) return;
-        rows.Add(TvInfo(game == 1 ? "Conquistas do Gran Turismo" : "Conquistas do Gran Turismo 2", () => list.Count + " conquistas",
-            game == 1 ? "Entre na conta para que as conquistas sejam registradas enquanto você joga."
-                      : "Entre na conta para que as conquistas sejam registradas enquanto você joga (o RetroAchievements reconhece cada disco)."));
+        rows.Add(TvInfo(game == 1 ? "Conquistas do Gran Turismo" : "Conquistas do Gran Turismo 2", () => list.Count + " " + Translate("conquistas"),
+            game == 1 ? "Conecte sua conta para ver as conquistas, registrar as novas e acompanhar o seu progresso."
+                      : "Conecte sua conta para ver as conquistas, registrar as novas e acompanhar o seu progresso."));
         foreach (var f in list)
         {
             var fields = f;
-            rows.Add(new TvRow { Title = fields[5], Help = () => fields[6], BadgeKey = fields[2] + "_lock" });
+            rows.Add(new TvRow { Title = uiLanguage == 0 ? fields[5] : fields[3], Help = () => uiLanguage == 0 ? fields[6] : fields[4], BadgeKey = fields[2] + "_lock" });
         }
+    }
+
+    bool HasOnlyEuropeanDiscFor(int game)
+    {
+        if (game == 1) return !File.Exists(americanDiscs[0]) && File.Exists(europeanDiscs[0]);
+        return !File.Exists(americanDiscs[1]) && !File.Exists(americanDiscs[2])
+            && (File.Exists(europeanDiscs[1]) || File.Exists(europeanDiscs[2]));
     }
 
     void AddAchievementRows(List<TvRow> rows,int game)
     {
+        if (HasOnlyEuropeanDiscFor(game))
+            rows.Add(TvInfo("Disco europeu (PAL)", () => Translate("Somente discos dos EUA"),
+                "As conquistas do RetroAchievements funcionam nos discos americanos (USA/NTSC). Nos discos europeus (PAL) elas ficam desativadas."));
         if(raToken==null)
         {
             rows.Add(TvAction("Conta RetroAchievements","Entrar",()=>tv.OpenLogin(game),"Conecte sua conta para ver as conquistas, registrar as novas e acompanhar o seu progresso.",null));
             return;
         }
         rows.Add(TvAction(raUser,"Sair da conta",()=>{
-            if(File.Exists(RaAccount)) File.Delete(RaAccount);
-            if(File.Exists(RaAccount+".antes-substituir.bak")) File.Delete(RaAccount+".antes-substituir.bak");
-            raGeneration++; raToken=raUser=null; raPending.Clear(); raLists.Clear(); raStatus.Clear(); tv.Rebuild(true);
+            raGeneration++; raToken=raUser=null; raPending.Clear(); raLists.Clear(); raStatus.Clear();
+            bool signOutRecorded = false;
+            try
+            {
+                Directory.CreateDirectory(DataFolder);
+                using (File.Open(RaSignOutMarker, FileMode.OpenOrCreate, FileAccess.Write)) { }
+                signOutRecorded = true;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+
+            bool localRemovalFailed = false;
+            bool accountRemoved = false;
+            foreach (string path in new[] { RaAccount, RaAccount + ".antes-substituir.bak" })
+            {
+                try { File.Delete(path); if (path == RaAccount) accountRemoved = true; }
+                catch (IOException) { localRemovalFailed = true; }
+                catch (UnauthorizedAccessException) { localRemovalFailed = true; }
+            }
+            tv.Rebuild(true);
+            if (!signOutRecorded && !accountRemoved)
+                MessageBox.Show(this, Translate("A saída não pôde ser salva. A conta pode voltar ao reabrir o launcher."),
+                    "RetroAchievements", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            else if (localRemovalFailed)
+                MessageBox.Show(this, Translate("Sessão encerrada. Não foi possível remover todos os arquivos locais da conta."),
+                    "RetroAchievements", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         },"Desconectar deste computador.",null));
         rows.Add(TvAction(game==1?"Gran Turismo":"Gran Turismo 2 · Arcade e Simulação",raStatus.ContainsKey(game)?raStatus[game]:"Atualizar",()=>FetchAchievements(game),"Atualizar conquistas da conta.",()=>!raPending.Contains(game)));
         if(raLists.ContainsKey(game)) rows.AddRange(raLists[game]);

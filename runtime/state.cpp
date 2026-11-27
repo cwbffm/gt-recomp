@@ -39,7 +39,7 @@ void cpu_jmpbufs(void (*fn)(void* p, size_t bytes));
 static constexpr uintptr_t kStackHint = sizeof(void*) == 8 ? (uintptr_t)0x0000000700000000ull : 0;
 static constexpr size_t kStackSize = 32u << 20;
 static constexpr uint32_t kMagic = 0x53535447;  // "GTSS"
-static constexpr uint32_t kVersion = 2;
+static constexpr uint32_t kVersion = 3;
 
 static uint8_t* stack_base = nullptr;
 static uint8_t* stack_top = nullptr;
@@ -213,7 +213,16 @@ struct Header {
     uint64_t stack_len;
     uint64_t data_len;
     uint64_t jb[32];
+    uint64_t checksum;
 };
+
+// Detect accidental corruption before applying a state. This is not authentication.
+static uint64_t state_checksum(Header header, const uint8_t* stack, const uint8_t* data) {
+    header.checksum = 0;
+    uint64_t hash = fnv(14695981039346656037ull, reinterpret_cast<const uint8_t*>(&header), sizeof header);
+    hash = fnv(hash, stack, static_cast<size_t>(header.stack_len));
+    return fnv(hash, data, static_cast<size_t>(header.data_len));
+}
 
 static void all_modules(StateIO& s) {
     hw_state(s);
@@ -249,6 +258,7 @@ __attribute__((noinline)) static void save_file(int slot) {
     h.stack_len = (uintptr_t)stack_top - sp;
     h.data_len = data.size();
     memcpy(h.jb, point_jb, sizeof h.jb);
+    h.checksum = state_checksum(h, reinterpret_cast<const uint8_t*>(sp), data.data());
     // written to a temporary file and swapped in, so an interrupted save keeps the previous state
     std::string path = slot_path(slot), temporary = path + ".tmp";
     FILE* f = fopen(temporary.c_str(), "wb");
@@ -303,7 +313,12 @@ __attribute__((noinline)) static void load_file(int slot) {
     if (!ok || h.magic != kMagic) err = "not a save state";
     else if (h.version != kVersion) err = "made by an older version";
     else if (h.build_id != build_id || h.pointer_size != sizeof(void*)) err = "made by a different build";
-    else if (h.stack_len > kStackSize || h.stack_len > (uintptr_t)(stack_top - stack_base) ||
+    else if (h.stack_hi <= h.stack_lo || h.stack_hi > UINTPTR_MAX ||
+             h.stack_hi - h.stack_lo > kStackSize ||
+             h.stack_len == 0 || h.stack_len > h.stack_hi - h.stack_lo ||
+             h.stack_len > (uintptr_t)(stack_top - stack_base) ||
+             rt_jmp_sp(h.jb) != h.stack_hi - h.stack_len ||
+             h.image_hi <= h.image_lo || h.image_hi > UINTPTR_MAX ||
              h.image_hi - h.image_lo != image_hi - image_lo || h.data_len > (256u << 20))
         err = "corrupt";
     std::vector<uint8_t> stack, data;
@@ -312,6 +327,10 @@ __attribute__((noinline)) static void load_file(int slot) {
         data.resize(h.data_len);
         if (fread(stack.data(), 1, stack.size(), f) != stack.size() || fread(data.data(), 1, data.size(), f) != data.size())
             err = "truncated";
+        else if (fgetc(f) != EOF || ferror(f))
+            err = "invalid file length";
+        else if (h.checksum != state_checksum(h, stack.data(), data.data()))
+            err = "checksum mismatch";
     }
     fclose(f);
     if (!err.empty()) {

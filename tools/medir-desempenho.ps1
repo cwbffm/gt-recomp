@@ -47,8 +47,10 @@ foreach ($escala in $Escalas) {
         Copy-Item -LiteralPath $log -Destination $destino -Force
         $linhas = Get-Content -LiteralPath $destino
         $placa = ($linhas | Select-String 'drawing: (.*)' | Select-Object -First 1).Matches.Groups[1].Value
-        # cada relatório cobre 300 quadros; ficam os que caem dentro da corrida
-        $relatorio = 0; $medianas = @(); $p99 = @(); $piores = @(); $emu = @(); $faltas = 0
+        # O motor omite o primeiro bloco de 300 quadros durante o aquecimento.
+        # A contagem parte de 300 para incluir todos os blocos inteiros da corrida.
+        $relatorio = 300; $medianas = @(); $p99 = @(); $piores = @(); $emu = @(); $faltas = 0
+        $pacing = @(); $otherWork = @()
         foreach ($l in $linhas) {
             if ($l -match 'profile: frame median ([\d.]+) ms, 99% ([\d.]+) ms, worst ([\d.]+) ms.*audio refills (\d+)') {
                 $relatorio += 300
@@ -56,6 +58,9 @@ foreach ($escala in $Escalas) {
                     $medianas += [double]$Matches[1]; $p99 += [double]$Matches[2]; $piores += [double]$Matches[3]
                     $faltas += [int]$Matches[4]
                 }
+            } elseif ($l -match 'profile: frame pacing ([\d.]+) ms/frame, other work ([\d.]+) ms/frame' -and $relatorio -gt $inicioCorrida) {
+                $pacing += [double]$Matches[1]
+                $otherWork += [double]$Matches[2]
             } elseif ($l -match 'profile: [\d.]+ ms/frame: emu ([\d.]+)' -and $relatorio -gt $inicioCorrida) {
                 $emu += [double]$Matches[1]
             }
@@ -65,9 +70,11 @@ foreach ($escala in $Escalas) {
             Medicao = $nome
             Desenho = $placa
             'Quadro tipico (ms)' = & $media $medianas
-            '99% (ms)' = & $media $p99
+            'P99 médio dos blocos (ms)' = & $media $p99
             'Pior (ms)' = $(if ($piores.Count) { ($piores | Measure-Object -Maximum).Maximum } else { '-' })
-            'Jogo (ms)' = & $media $emu
+            'Emulação e espera (ms)' = & $media $emu
+            'Espera de cadência (ms)' = & $media $pacing
+            'Trabalho restante (ms)' = & $media $otherWork
             'Falhas de audio' = $faltas
             Saida = $p.ExitCode
         }

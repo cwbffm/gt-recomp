@@ -18,14 +18,7 @@ sealed partial class Launcher
     const int PadOptions = 4096;   // X no Xbox, quadrado no PlayStation
     int favoriteGame = 1;
 
-    static readonly string[] Gt2DiscFiles = { "SCUS-94455-arcade.chd", "SCUS-94488-simulation.chd" };
     int selectedGt2Disc;
-
-
-    static int Gt2DiscCount()
-    {
-        return Gt2DiscFiles.Count(name => File.Exists(Path.Combine(InstallFolder, name)));
-    }
 
     void ShowGt2Discs()
     {
@@ -43,7 +36,8 @@ sealed partial class Launcher
     {
         const float VW = 1672, VH = 941;
         static readonly string[] MenuNames = { "Jogar", "Conquistas", "Configurações", "Sobre", "Sair" };
-        static readonly float[] MenuY = { 269, 344, 421, 497, 573 };  // placas do menu, mesmo espaçamento
+        static readonly float[] MenuY = { 270.9f, 347.7f, 424.5f, 501.3f, 578.1f };
+        const float MenuHalfHeight = 33.9f, MenuLeft = 31f, MenuRightInset = 9.38f;
         static readonly Color Gt1 = Color.FromArgb(38, 132, 255), Gt2 = Color.FromArgb(232, 40, 52);
                 static readonly string[] Years = { "1997", "1999" };
         static readonly string[] Texts = {
@@ -75,6 +69,7 @@ sealed partial class Launcher
         const int FadeMs = 650;
         readonly Timer animation = new Timer { Interval = 33 };
         int selected, menu, hoverCard = -1, hoverHint = -1;
+        internal bool IsGt2Selected { get { return selected == 1; } }
         bool started;
         string device = "Teclado e mouse";
         string toast;
@@ -91,7 +86,7 @@ sealed partial class Launcher
             this.owner = owner;
             SetStyle(ControlStyles.Selectable | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-            AccessibleName = "GT Recomp. Cima e baixo escolhem o menu, esquerda e direita escolhem o jogo, Enter confirma.";
+            RefreshLanguage();
             for (int i = 0; i < 2; i++)
             {
                 string tag = i == 0 ? "gt1" : "gt2";
@@ -176,16 +171,17 @@ sealed partial class Launcher
             Invalidate();
         }
 
-        bool gt2Picker;
+        bool gt2Picker, confirmingGt2;
         int gt2Mode;
 
-        public void OpenGt2Picker()
+        public async void OpenGt2Picker()
         {
             SelectGame(1);
             gt2Mode = owner.selectedGt2Disc;
             gt2Picker = true;
             Focus();
             Invalidate();
+            await owner.RefreshInstalledDiscs();
         }
 
         void CloseGt2Picker()
@@ -211,8 +207,16 @@ sealed partial class Launcher
 
         async void StartGt2()
         {
-            CloseGt2Picker();
-            await owner.Play(gt2Mode);
+            if (confirmingGt2 || owner.busy) return;
+            confirmingGt2 = true;
+            try
+            {
+                await owner.RefreshInstalledDiscs();
+                if (IsDisposed || !gt2Picker || owner.busy) return;
+                CloseGt2Picker();
+                await owner.PrimaryAction(gt2Mode, discListFresh: true);
+            }
+            finally { confirmingGt2 = false; }
         }
 
         void MoveMenu(int step)
@@ -240,7 +244,9 @@ sealed partial class Launcher
         {
             owner.favoriteGame = selected + 1;
             owner.SaveTvPreferences();
-            Toast((selected == 0 ? "Gran Turismo" : "Gran Turismo 2") + " agora abre selecionado ao iniciar o launcher.");
+            Toast(selected == 0
+                ? "Gran Turismo agora abre selecionado ao iniciar o launcher."
+                : "Gran Turismo 2 agora abre selecionado ao iniciar o launcher.");
         }
 
         public void StartGame()
@@ -260,6 +266,17 @@ sealed partial class Launcher
                 else if ((pressed & (PadRight | PadDown)) != 0) PickGt2Mode(1);
                 return;
             }
+            if (discImportFocused)
+            {
+                if ((pressed & PadConfirm) != 0) ImportFooterAction();
+                else if ((pressed & PadBack) != 0) DismissDiscImport();
+                else if ((pressed & (PadUp | PadDown | PadLeft | PadRight)) != 0)
+                {
+                    discImportFocused = false;
+                    Invalidate();
+                }
+                return;
+            }
             if ((pressed & PadUp) != 0) MoveMenu(-1);
             if ((pressed & PadDown) != 0) MoveMenu(1);
             if ((pressed & (PadLeft | PadPrevious | PadGamePrevious)) != 0) SelectGame(0);
@@ -276,7 +293,7 @@ sealed partial class Launcher
         {
             Keys key = keyData & Keys.KeyCode;
             return key == Keys.Up || key == Keys.Down || key == Keys.Left || key == Keys.Right || key == Keys.Enter ||
-                key == Keys.Escape || base.IsInputKey(keyData);
+                key == Keys.Escape || (key == Keys.Tab && owner.discImportFinished && !gt2Picker) || base.IsInputKey(keyData);
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -290,6 +307,25 @@ sealed partial class Launcher
                     case Keys.Enter: case Keys.Space: StartGt2(); break;
                     case Keys.Left: case Keys.Up: PickGt2Mode(0); break;
                     case Keys.Right: case Keys.Down: PickGt2Mode(1); break;
+                }
+                e.Handled = e.SuppressKeyPress = true;
+                return;
+            }
+            if (e.KeyCode == Keys.Tab && owner.discImportFinished)
+            {
+                discImportFocused = !discImportFocused;
+                Invalidate();
+                e.Handled = e.SuppressKeyPress = true;
+                return;
+            }
+            if (discImportFocused)
+            {
+                if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) ImportFooterAction();
+                else if (e.KeyCode == Keys.Escape) DismissDiscImport();
+                else
+                {
+                    discImportFocused = false;
+                    Invalidate();
                 }
                 e.Handled = e.SuppressKeyPress = true;
                 return;
@@ -349,10 +385,29 @@ sealed partial class Launcher
             }
         }
 
+        internal void RefreshLanguage()
+        {
+            AccessibleName = Translate("GT Recomp. Cima e baixo escolhem o menu, esquerda e direita escolhem o jogo, Enter confirma.");
+            Invalidate();
+        }
+
+        PointF[] MenuPlateCorners(int index)
+        {
+            float top = MenuY[index] - MenuHalfHeight, bottom = MenuY[index] + MenuHalfHeight;
+            return new[] {
+                new PointF(MenuLeft, top), new PointF(SlabRight(top) - MenuRightInset, top),
+                new PointF(SlabRight(bottom) - MenuRightInset, bottom), new PointF(MenuLeft, bottom)
+            };
+        }
+
         int MenuAt(PointF a)
         {
             for (int i = 0; i < MenuY.Length; i++)
-                if (Math.Abs(a.Y - MenuY[i]) <= 35 && a.X >= 16 && a.X <= SlabRight(a.Y)) return i;
+            {
+                if (Math.Abs(a.Y - MenuY[i]) > MenuHalfHeight || a.X < MenuLeft || a.X > SlabRight(a.Y) - MenuRightInset) continue;
+                using (var plate = ChamferedPolygon(MenuPlateCorners(i), 6))
+                    if (plate.IsVisible(P(a.X, a.Y))) return i;
+            }
             return -1;
         }
 
@@ -384,7 +439,8 @@ sealed partial class Launcher
                 return;
             }
             int item = MenuAt(a), card = CardAt(a), hint = HintAt(e.Location);
-            Cursor = item >= 0 || card >= 0 || hint >= 0 ? Cursors.Hand : Cursors.Default;
+            bool importAction = owner.discImportFinished && discImportAction.Contains(Logical(e.Location));
+            Cursor = item >= 0 || card >= 0 || hint >= 0 || importAction ? Cursors.Hand : Cursors.Default;
             bool changed = false;
             if (item >= 0 && item != menu) { menu = item; changed = true; }
             if (card != hoverCard) { hoverCard = card; changed = true; }
@@ -414,7 +470,11 @@ sealed partial class Launcher
                 return;
             }
             int item = MenuAt(a), card = CardAt(a), hint = HintAt(e.Location);
-            if (item >= 0) { menu = item; ActivateMenu(); }
+            if (owner.discImportFinished && discImportAction.Contains(Logical(e.Location)))
+            {
+                ImportFooterAction();
+            }
+            else if (item >= 0) { discImportFocused = false; menu = item; ActivateMenu(); }
             else if (card >= 0) SelectGame(card);
             else if (hint == 0) ActivateMenu();
             else if (hint == 1) { menu = 0; Invalidate(); }
@@ -528,8 +588,8 @@ sealed partial class Launcher
             PaintDescription(g);
             PaintHints(g);
             PaintSidebar(g);
-            PaintToast(g);
             if (gt2Picker) PaintGt2Picker(g);
+            PaintToast(g);
         }
 
         // ---- escolha do disco do GT2 (Arcade / Simulação) -------------------------------------------
@@ -637,14 +697,14 @@ sealed partial class Launcher
                     g.Clip = keep;
                     using (var edge = new Pen(on ? Gt2 : Color.FromArgb(58, 64, 74), (on ? 3 : 2) * k)) g.DrawPath(edge, shape);
                 }
-                Italic(g, mode == 0 ? "Arcade" : "Simulação", heading, Brushes.White, PP(ox + 62, 236), .17f);
+                Italic(g, Translate(mode == 0 ? "Arcade" : "Simulação"), heading, Brushes.White, PP(ox + 62, 236), .17f);
                 using (var muted = new SolidBrush(Color.FromArgb(206, 210, 218)))
-                    g.DrawString(mode == 0 ? "Corrida rápida e Time Trial" : "Carreira, licenças e garagem", sub, muted, PP(ox + 58, 326));
+                    g.DrawString(Translate(mode == 0 ? "Corrida rápida e Time Trial" : "Carreira, licenças e garagem"), sub, muted, PP(ox + 58, 326));
                 Color bar = on ? Gt2 : Color.FromArgb(120, 128, 140);
                 using (var solid = new SolidBrush(bar)) g.FillRectangle(solid, PR(ox + 60, 396, 106, 5));
                 using (var fade = new LinearGradientBrush(PR(ox + 166, 396, 90, 5), Color.FromArgb(120, bar), Color.FromArgb(0, bar), LinearGradientMode.Horizontal))
                     g.FillRectangle(fade, PR(ox + 166, 396, 90, 5));
-                bool present = File.Exists(Path.Combine(InstallFolder, Gt2DiscFiles[mode]));
+                bool present = File.Exists(owner.installedDiscs[mode + 1]);
                 using (var pen = new Pen(Color.FromArgb(220, 224, 230), 2.2f * k))
                 using (var icon = Rounded(PR(ox + 61, 438, 44, 30), 7 * k))
                 {
@@ -653,7 +713,7 @@ sealed partial class Launcher
                     using (var dot = new SolidBrush(Color.FromArgb(220, 224, 230))) g.FillEllipse(dot, PR(ox + 92, 459, 6, 6));
                 }
                 using (var text = new SolidBrush(present ? Color.White : Color.FromArgb(255, 120, 120)))
-                    g.DrawString(present ? "CHD disponível" : "CHD ausente", info, text, PP(ox + 122, 436));
+                    g.DrawString(Translate(present ? "Disco disponível" : "Disco ausente"), info, text, PP(ox + 122, 436));
             }
 
             // dicas com os botões do aparelho em uso (controle PlayStation, Xbox, genérico ou teclado),
@@ -677,8 +737,8 @@ sealed partial class Launcher
                         glyph = size.Width / k;
                     }
                     else glyph = PaintGlyph(g, i == 1 ? PadConfirm : PadBack, hx, hy);
-                    var text = g.MeasureString(labels[i], hint);
-                    g.DrawString(labels[i], hint, muted, P(hx + glyph + 12, 0).X, P(0, hy).Y - text.Height / 2);
+                    var text = g.MeasureString(Translate(labels[i]), hint);
+                    g.DrawString(Translate(labels[i]), hint, muted, P(hx + glyph + 12, 0).X, P(0, hy).Y - text.Height / 2);
                     hx += glyph + 12 + text.Width / k + 24;
                     if (i < 2)
                     {
@@ -801,55 +861,91 @@ sealed partial class Launcher
         }
 
         // ---- menu lateral ---------------------------------------------------------------------------
-        // as placas do menu vêm da arte; o destaque, os ícones e os textos são desenhados aqui
-        static float SlabRight(float y) { return 327 - .33f * (y - 236); }
+        static float SlabRight(float y) { return 336f - .295f * (y - 228f); }
 
         void PaintSidebar(Graphics g)
         {
-            const float Half = 33, Number = 33, Icon = 74, Left = 101;
+            const float Icon = 71, Left = 114;
+            const float RailLeft = 22f, RailPad = 9f;
+            float railTop = MenuY[0] - MenuHalfHeight - RailPad;
+            float railBottom = MenuY[MenuY.Length - 1] + MenuHalfHeight + RailPad;
+            var railCorners = new[] {
+                new PointF(RailLeft, railTop), new PointF(SlabRight(railTop), railTop),
+                new PointF(SlabRight(railBottom), railBottom), new PointF(RailLeft, railBottom)
+            };
+            using (var rail = ChamferedPolygon(railCorners, 8))
+            using (var backing = new LinearGradientBrush(P(RailLeft, railTop), P(RailLeft, railBottom),
+                Color.FromArgb(248, 14, 16, 21), Color.FromArgb(252, 7, 9, 13)))
+            using (var railCarbon = new HatchBrush(HatchStyle.DarkDownwardDiagonal, Color.FromArgb(14, 255, 255, 255), Color.Transparent))
+            using (var railEdge = new Pen(Color.FromArgb(68, 130, 142, 162), Math.Max(1, 1.15f * k)) { LineJoin = LineJoin.Miter })
+            {
+                g.FillPath(backing, rail);
+                g.FillPath(railCarbon, rail);
+                g.DrawPath(railEdge, rail);
+            }
             // um só tamanho de letra: o maior em que todos os nomes cabem na própria placa (elas estreitam para baixo)
             float px = 23;
             for (; px > 14; px -= .5f)
             {
                 bool fits = true;
                 for (int i = 0; i < MenuNames.Length && fits; i++)
-                    fits = SpacedWidth(g, MenuNames[i].ToUpperInvariant(), "@tech", px, 1f) / stretchX <= SlabRight(MenuY[i]) - Left - 6;
+                    fits = SpacedWidth(g, Translate(MenuNames[i]), "@textsemi", px, 0f) / stretchX <= SlabRight(MenuY[i] + 10) - MenuRightInset - Left - 10;
                 if (fits) break;
             }
             for (int i = 0; i < MenuNames.Length; i++)
             {
-                float y = MenuY[i], top = y - Half + 2, bottom = y + Half - 2;
+                float y = MenuY[i], top = y - MenuHalfHeight, bottom = y + MenuHalfHeight;
                 bool on = i == menu;
-                if (on)
+                float rightTop = SlabRight(top) - MenuRightInset;
+                var corners = MenuPlateCorners(i);
+                using (var plate = ChamferedPolygon(corners, 6))
                 {
-                    // destaque: preenchimento e cantos de mira acompanhando a placa inclinada
-                    float x0 = 27, r0 = SlabRight(top) - 4, r1 = SlabRight(bottom) - 4;
-                    var shape = new[] { new PointF(x0, top), new PointF(r0, top), new PointF(r1, bottom), new PointF(x0, bottom) };
-                    using (var fill = new LinearGradientBrush(P(x0, y), P(r0, y), Color.FromArgb(95, Accent), Color.FromArgb(30, Accent)))
-                        g.FillPolygon(fill, Poly(shape));
-                    float arm = 20, drop = 15;
-                    float dx = (r1 - r0) * drop / (bottom - top);
-                    var corners = new[] {
-                        new[] { x0 + arm, top, x0, top, x0, top + drop },
-                        new[] { r0 - arm, top, r0, top, r0 + dx, top + drop },
-                        new[] { x0 + arm, bottom, x0, bottom, x0, bottom - drop },
-                        new[] { r1 - arm, bottom, r1, bottom, r1 - dx, bottom - drop } };
-                    for (int glow = 3; glow >= 0; glow--)
-                        using (var pen = new Pen(glow == 0 ? Mix(Accent, Color.White, .3f) : Color.FromArgb(40 + (3 - glow) * 25, Accent),
-                            glow == 0 ? Math.Max(1.5f, 2.6f * k) : glow * 4 * k) { LineJoin = LineJoin.Miter, StartCap = LineCap.Square, EndCap = LineCap.Square })
-                            foreach (var c in corners) g.DrawLines(pen, Poly(c));
+                    if (on)
+                    {
+                        for (int glow = 2; glow >= 1; glow--)
+                            using (var gp = new Pen(Color.FromArgb(glow == 2 ? 24 : 48, Accent), (glow * 5.5f + 2) * k) { LineJoin = LineJoin.Miter })
+                                g.DrawPath(gp, plate);
+                    }
+                    var stateClip = g.Save();
+                    g.SetClip(plate, CombineMode.Intersect);
+                    if (on)
+                    {
+                        using (var fill = new LinearGradientBrush(P(MenuLeft, y), P(rightTop, y),
+                            Mix(Color.FromArgb(20, 23, 30), Accent, .38f), Color.FromArgb(14, 16, 22)))
+                            g.FillPath(fill, plate);
+                    }
+                    else
+                    {
+                        using (var fill = new LinearGradientBrush(P(MenuLeft, top), P(MenuLeft, bottom),
+                            Color.FromArgb(28, 31, 38), Color.FromArgb(12, 14, 18)))
+                            g.FillPath(fill, plate);
+                    }
+                    using (var carbon = new HatchBrush(HatchStyle.DarkDownwardDiagonal,
+                        Color.FromArgb(on ? 24 : 16, 255, 255, 255), Color.Transparent))
+                        g.FillPath(carbon, plate);
+                    // filete superior metálico discreto
+                    using (var sheen = new Pen(Color.FromArgb(on ? 95 : 40, 225, 234, 248), Math.Max(1, 1.1f * k)))
+                        g.DrawLine(sheen, P(MenuLeft + 8, top + 1.2f), P(rightTop - 8, top + 1.2f));
+                    // barra vertical neon na borda esquerda (identidade GT Hub)
+                    float barW = on ? 6f : 3.2f;
+                    using (var bar = new SolidBrush(on ? Accent : Color.FromArgb(95, Accent)))
+                        g.FillRectangle(bar, R(MenuLeft, top, barW, bottom - top));
+                    if (on)
+                        using (var core = new SolidBrush(Mix(Accent, Color.White, .42f)))
+                            g.FillRectangle(core, R(MenuLeft, top + 8, 2.2f, bottom - top - 16));
+                    g.Restore(stateClip);
+
+                    Color rim = on ? Mix(Accent, Color.White, .25f) : Color.FromArgb(84, 92, 106);
+                    using (var edge = new Pen(rim, Math.Max(1, (on ? 1.85f : 1.15f) * k)) { LineJoin = LineJoin.Miter })
+                        g.DrawPath(edge, plate);
                 }
-                Color ink = on ? Color.White : Color.FromArgb(205, 210, 220);
-                Color number = on ? Mix(Accent, Color.White, .2f) : Color.FromArgb(115, 124, 140);
-                // textos e ícones sem o alongamento da janela (só as placas acompanham a arte)
-                var state = Unstretched(g, Number, y);
-                SpacedText(g, "0" + (i + 1), "@techbold", 14, Number, y, number, .5f);
-                g.Restore(state);
-                state = Unstretched(g, Icon, y);
-                PaintIcon(g, i, Icon, y, ink, .74f);
+
+                Color ink = on ? Color.White : Color.FromArgb(218, 222, 230);
+                var state = Unstretched(g, Icon, y);
+                PaintIcon(g, i, Icon, y, on ? Mix(Color.White, Accent, .12f) : ink, .74f);
                 g.Restore(state);
                 state = Unstretched(g, Left, y);
-                SpacedText(g, MenuNames[i].ToUpperInvariant(), "@tech", px, Left, y, ink, 1f);
+                SpacedText(g, Translate(MenuNames[i]), "@textsemi", px, Left, y, ink, 0f);
                 g.Restore(state);
             }
         }
@@ -875,8 +971,10 @@ sealed partial class Launcher
             {
                 float height = font.GetHeight(g);
                 float pos = P(x, 0).X, top = P(0, cy).Y - height / 2;
+                float spaceW = font.Size * .34f;
                 foreach (char c in text)
                 {
+                    if (c == ' ') { pos += spaceW + spacing * k; continue; }
                     string ch = c.ToString();
                     g.DrawString(ch, font, brush, pos, top, format);
                     pos += g.MeasureString(ch, font, 10000, format).Width + spacing * k;
@@ -889,9 +987,33 @@ sealed partial class Launcher
         {
             var font = GetFont(family, px, FontStyle.Regular);
             float width = 0;
+            float spaceW = font.Size * .34f / k;
             using (var format = StringFormat.GenericTypographic)
-                foreach (char c in text) width += g.MeasureString(c.ToString(), font, 10000, format).Width / k + spacing;
+                foreach (char c in text) width += (c == ' ' ? spaceW : g.MeasureString(c.ToString(), font, 10000, format).Width / k) + spacing;
             return width - spacing;
+        }
+
+        // polígono com cantos chanfrados a 45° (botões de carbono no padrão GT Hub)
+        GraphicsPath ChamferedPolygon(PointF[] art, float cut)
+        {
+            var pts = Poly(art);
+            float r = cut * k;
+            var path = new GraphicsPath();
+            int n = pts.Length;
+            Func<PointF, PointF, float, PointF> toward = (a, b, d) => {
+                float dx = b.X - a.X, dy = b.Y - a.Y, len = (float)Math.Sqrt(dx * dx + dy * dy);
+                float t = len < 1e-3f ? 0 : Math.Min(.5f, d / len);
+                return new PointF(a.X + dx * t, a.Y + dy * t);
+            };
+            var verts = new List<PointF>(n * 2);
+            for (int i = 0; i < n; i++)
+            {
+                PointF prev = pts[(i + n - 1) % n], cur = pts[i], next = pts[(i + 1) % n];
+                verts.Add(toward(cur, prev, r));
+                verts.Add(toward(cur, next, r));
+            }
+            path.AddPolygon(verts.ToArray());
+            return path;
         }
 
         // polígono com cantos arredondados (cartões e botões)
@@ -1007,7 +1129,7 @@ sealed partial class Launcher
                                 g.DrawPath(pen, path);
                         using (var pen = new Pen(Mix(color, Color.White, .45f), Math.Max(2, 3.2f * k))) g.DrawPath(pen, path);
                     }
-                    if (i == 1) PaintBadge(g, Gt2DiscCount() == 2 ? "2 DISCOS" : "GT2", Cards[1][1].X - 30, Cards[1][1].Y + 28, Gt2);
+                    if (i == 1) PaintBadge(g, owner.installedDiscs.Skip(1).Count(disc => disc != null) == 2 ? Translate("2 DISCOS") : "GT2", Cards[1][1].X - 30, Cards[1][1].Y + 28, Gt2);
                 }
             }
             for (int i = 0; i < 2; i++)
@@ -1105,8 +1227,8 @@ sealed partial class Launcher
                 for (int i = 0; i < rows.Length; i++)
                 {
                     float y = rows[i];
-                    g.DrawString(SpecLabels[i], label, dim, R(1056, y - 10, 120, 20), left);
-                    g.DrawString(Specs[selected][i], value, white, R(1096, y - 10, 180, 20), right);
+                    g.DrawString(Translate(SpecLabels[i]), label, dim, R(1056, y - 10, 120, 20), left);
+                    g.DrawString(Translate(Specs[selected][i]), value, white, R(1096, y - 10, 180, 20), right);
                     if (i >= 1 && i <= 3)
                     {
                         float t = SpecBars[selected][i - 1];
@@ -1123,7 +1245,7 @@ sealed partial class Launcher
             var body = GetFont("@text", 18.5f, FontStyle.Regular);
             using (var brush = new SolidBrush(Color.FromArgb(228, 232, 240)))
             using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisWord })
-                g.DrawString(Texts[selected], body, brush, R(1328, 690, 296, 150), format);
+                g.DrawString(Translate(Texts[selected]), body, brush, R(1328, 690, 296, 150), format);
         }
 
         float TextWidth(Graphics g, string text, float px)
@@ -1212,7 +1334,13 @@ sealed partial class Launcher
 
         void PaintHints(Graphics g)
         {
+            if (owner.discImportFile != null)
+            {
+                PaintDiscImport(g);
+                return;
+            }
             string[] labels = { "Selecionar", "Voltar", "Opções do Jogo", "Favorito" };
+            for (int i = 0; i < labels.Length; i++) labels[i] = Translate(labels[i]);
             int[] actions = { PadConfirm, PadBack, PadOptions, PadSettings };
             float cx = 188, cy = 906;
             var font = GetFont("@textsemi", 22, FontStyle.Regular);
@@ -1235,6 +1363,85 @@ sealed partial class Launcher
                         g.DrawLine(pen, P(cx, cy - 13), P(cx, cy + 13));
                     cx += 24;
                 }
+            }
+        }
+
+        RectangleF discImportAction;
+        bool discImportFocused;
+
+        public void RefreshDiscImport()
+        {
+            discImportFocused = owner.discImportFinished;
+            AccessibleDescription = owner.discImportMessage == null ? null :
+                Translate(owner.discImportMessage) + " · " + owner.discImportFile +
+                (owner.discImportError == null ? "" : " · " + Translate(owner.discImportError));
+            Invalidate();
+        }
+
+        void DismissDiscImport()
+        {
+            owner.discImportFinished = false;
+            owner.discImportFile = owner.discImportMessage = owner.discImportError = null;
+            discImportAction = RectangleF.Empty;
+            RefreshDiscImport();
+        }
+
+        async void ImportFooterAction()
+        {
+            int mode = owner.discImportMode;
+            bool succeeded = owner.discImportSucceeded;
+            SelectGame(mode < 0 ? 0 : 1);
+            if (succeeded) DismissDiscImport();
+            await owner.PrimaryAction(mode);
+        }
+
+        void PaintDiscImport(Graphics g)
+        {
+            var bounds = R(184, 880, 1457, 52);
+            using (var background = new LinearGradientBrush(bounds, Color.FromArgb(35, 40, 51), Color.FromArgb(11, 15, 23), 90))
+            using (var edge = new Pen(Color.FromArgb(95, 110, 136), Math.Max(1, k)))
+            {
+                g.FillRectangle(background, bounds);
+                g.DrawRectangle(edge, bounds.X, bounds.Y, bounds.Width, bounds.Height);
+            }
+            Array.Clear(hintAreas, 0, hintAreas.Length);
+            string text = Translate(owner.discImportMessage);
+            if (owner.discImportError != null) text += " · " + Translate(owner.discImportError);
+            Color tone = !owner.discImportFinished ? Accent :
+                owner.discImportSucceeded ? Color.FromArgb(108, 224, 140) : Color.FromArgb(255, 125, 128);
+            using (var trim = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+            using (var brush = new SolidBrush(tone))
+            {
+                var font = GetFont("@textsemi", 17, FontStyle.Regular);
+                g.DrawString(owner.discImportFile, font, Brushes.White, R(200, 883, 1000, 22), trim);
+                g.DrawString(text, font, brush, R(200, 906, 1090, 22), trim);
+                if (owner.discImportFinished)
+                {
+                    discImportAction = R(1310, 886, 313, 40);
+                    using (var edge = new Pen(tone, Math.Max(1, k)))
+                    using (var centered = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    {
+                        if (discImportFocused)
+                            using (var selectedFill = new SolidBrush(Color.FromArgb(40, tone)))
+                                g.FillRectangle(selectedFill, discImportAction);
+                        g.DrawRectangle(edge, discImportAction.X, discImportAction.Y, discImportAction.Width, discImportAction.Height);
+                        g.DrawString(Translate(owner.discImportSucceeded ? "Jogar" : "Selecionar outra imagem"),
+                            font, Brushes.White, discImportAction, centered);
+                    }
+                    return;
+                }
+                discImportAction = RectangleF.Empty;
+                var rail = R(1310, 900, 237, 10);
+                using (var track = new SolidBrush(Color.FromArgb(53, 64, 83))) g.FillRectangle(track, rail);
+                int percent = owner.discImportPercent;
+                if (percent >= 0)
+                {
+                    g.FillRectangle(brush, rail.X, rail.Y, rail.Width * percent / 100, rail.Height);
+                    g.DrawString(percent + "%", font, Brushes.White, R(1560, 892, 64, 23), trim);
+                }
+                else
+                    using (var waiting = new HatchBrush(HatchStyle.ForwardDiagonal, tone, Color.FromArgb(53, 64, 83)))
+                        g.FillRectangle(waiting, rail);
             }
         }
 
@@ -1288,7 +1495,7 @@ sealed partial class Launcher
         {
             if (toast == null) return;
             var font = GetFont("@semi", 18, FontStyle.Regular);
-            var size = g.MeasureString(toast, font);
+            var size = g.MeasureString(Translate(toast), font);
             float w = Math.Min(560, size.Width / k + 36);
             var box = R(1640 - w, 28, w, 44);
             using (var path = RoundRect(box, 10 * k))
@@ -1297,7 +1504,7 @@ sealed partial class Launcher
                 using (var pen = new Pen(Color.FromArgb(200, Accent), Math.Max(1.5f, 2 * k))) g.DrawPath(pen, path);
             }
             using (var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
-                g.DrawString(toast, font, Brushes.White, RectangleF.Inflate(box, -12 * k, 0), center);
+                g.DrawString(Translate(toast), font, Brushes.White, RectangleF.Inflate(box, -12 * k, 0), center);
         }
 
         static GraphicsPath RoundRect(RectangleF r, float radius)

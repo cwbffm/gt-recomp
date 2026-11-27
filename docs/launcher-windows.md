@@ -2,7 +2,15 @@
 
 Abra **GT Recomp.exe** (ícone **GTR**) e jogue. O jogo já vem instalado: o launcher roda direto a imagem **game/SCUS-94194-rev1.chd** (USA Rev 1), validada pelo launcher. O Gran Turismo 2 também roda: escolha **Arcade** (`SCUS-94455-arcade.chd`) ou **Simulação** (`SCUS-94488-simulation.chd`), na mesma pasta.
 
-**Um motor para os três discos.** GT1, GT2 Arcade e GT2 Simulação abrem pelo mesmo motor (`system/runtime`: 64 e 32 bits, com e sem conquistas). O GT1 e o GT2 usam execução híbrida no motor padrão x64. No x86 e no motor com conquistas, o GT2 usa o interpretador. Os três discos compartilham a infraestrutura, com o mesmo vídeo (placa de vídeo, 1× a 8×, filtros, letras e HUD em HD), som, controle, estados rápidos, Configurações dentro do jogo e Memory Cards. O motor reconhece o disco sozinho. As opções **Velocímetro em km/h** e **Corridas a 60 fps** valem também para o GT2: no GT2 o km/h troca também peso (kg), distância (m) e torque para o sistema métrico, e os 60 fps ligam no começo de cada corrida (com retrovisor e fumaça dos pneus). Isso usa os códigos publicados pelo Silent (CookiePLMonster) para o GT2 americano, aplicados pelo motor; o 60 fps do GT2 desliga sozinho se o computador não der conta. Replays e fantasmas de ralis gravados a 30 fps podem sair errados com 60 fps ligado. Cada disco do GT2 guarda log e estados rápidos em `data/gt2/arcade` ou `data/gt2/simulation`.
+**Um motor para os três discos.** GT1, GT2 Arcade e GT2 Simulação abrem pelo mesmo motor em `system/runtime`, com builds x64 e x86, com e sem conquistas. O GT1 americano usa execução híbrida. O GT2 Arcade e Simulação usa o interpretador em NTSC e PAL quando aberto pelo launcher. Para desenvolvimento, a recompilação parcial do GT2 americano pode ser testada executando o motor padrão x64 diretamente com `GT2_NATIVE=1`. Os três discos compartilham a infraestrutura, com o mesmo vídeo (placa de vídeo, 1× a 8×, filtros, letras e HUD em HD), som, controle, estados rápidos, Configurações dentro do jogo e Memory Cards. O motor reconhece o disco sozinho. As opções **Velocímetro em km/h** e **Corridas a 60 fps** valem também para o GT2: no GT2 o km/h troca também peso (kg), distância (m) e torque para o sistema métrico, e os 60 fps ligam no começo de cada corrida (com retrovisor e fumaça dos pneus). Isso usa os códigos publicados pelo Silent (CookiePLMonster) para o GT2 americano, aplicados pelo motor; o 60 fps do GT2 desliga sozinho se o computador não der conta. Replays e fantasmas de ralis gravados a 30 fps podem sair errados com 60 fps ligado. Cada disco do GT2 guarda log e estados rápidos em `data/gt2/arcade` ou `data/gt2/simulation`.
+
+**Proporção de tela** — 4:3, 16:9, 21:9 ou Preencher. Os jogos usam a projeção original. A moldura escolhida pode acompanhar 4:3, 16:9 e 21:9. Preencher ocupa a área sem moldura.
+
+**Distância de desenho (GT2)** — em Gráficos, usa em corrida a distância dos replays. A opção usa o [patch do Silent](https://silentsblog.com/mods/gran-turismo-2/#higher-draw-distance) e só altera a rotina quando encontra a assinatura esperada. A sessão usa o interpretador e fica sem conquistas.
+
+
+**Discos europeus (PAL).** Coloque SCES-00984 (Gran Turismo), SCES-02380 (GT2 Arcade) e SCES-12380 (GT2 Simulação) em `game`. O launcher reconhece pelo código interno. A aba Sobre lista os códigos das duas regiões. Se ambas estiverem disponíveis para o mesmo jogo ou modo, o launcher pede a região ao iniciar. Os discos PAL rodam a 50 Hz pelo interpretador, com os estados rápidos em subpastas `pal`. O patch americano de km/h, o modo experimental de 60 fps e as conquistas ficam desativados nas sessões PAL.
+
 
 ## Tela inicial
 
@@ -21,6 +29,8 @@ Abra **GT Recomp.exe** (ícone **GTR**) e jogue. O jogo já vem instalado: o lau
 **Favorito** escolhe o jogo que já vem selecionado quando o launcher abre. A barra de baixo mostra os botões do controle que você está usando.
 
 ## Configurações
+
+Em **Sobre → Idioma do launcher**, escolha português brasileiro, inglês dos EUA ou do Reino Unido, espanhol, alemão, francês ou italiano. A interface já tem navegação e rótulos traduzidos. A cobertura de mensagens e textos de ajuda é parcial.
 
 Abrem no Modo TV, uma opção por linha, nas seções **Gráficos**, **Tela e áudio**, **Controles**, **Moldura** e **Memory Card**. Cima e baixo escolhem, esquerda e direita mudam o valor, **X/A** confirma, **L1/LB** e **R1/RB** trocam de seção, **Triângulo/Y** volta ao padrão, **Start** inicia o jogo e **Bolinha/B**, **Select**, **View** ou **Share** voltam para a tela inicial. A **Moldura** é de cada jogo, escolhido com **L2/LT** (GT1) e **R2/RT** (GT2); o resto vale para os dois. No teclado: setas, Enter, Esc, PgUp/PgDn, 1/2 e R. **Conquistas** e **Sobre** abrem pela tela inicial, separados das configurações.
 

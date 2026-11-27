@@ -261,9 +261,36 @@ static bool parse_card_path(const std::string& p, int* port, std::string* name) 
     return true;
 }
 
-static void card_event_ok(bool sw = true) {
-    deliver_event(sw ? 0xF4000001 : 0xF0000011, 0x0004);  // EvSpIOE
+static uint32_t card_events_pending[2];
+
+static void card_event(bool software, uint32_t spec) {
+    if (gt2_boot) {
+        // GT2 clears its completion flags immediately after submitting each request.
+        card_events_pending[software] |= spec;
+    } else {
+        deliver_event(software ? 0xF4000001 : 0xF0000011, spec);
+    }
 }
+
+void bios_card_vblank() {
+    if (!card_events_pending[0] && !card_events_pending[1]) return;
+    const CPU saved = g_cpu;
+    for (int software = 0; software < 2; ++software) {
+        uint32_t pending = card_events_pending[software];
+        card_events_pending[software] = 0;
+        for (uint32_t spec : {0x0004u, 0x0100u, 0x8000u}) {
+            if (!(pending & spec)) continue;
+            g_cpu.r[31] = 0xFFFFFFF0;
+            deliver_event(software ? 0xF4000001 : 0xF0000011, spec);
+        }
+    }
+    std::copy_n(saved.r, 32, g_cpu.r);
+    g_cpu.hi = saved.hi;
+    g_cpu.lo = saved.lo;
+    g_cpu.pc = saved.pc;
+}
+
+static void card_event_ok(bool software = true) { card_event(software, 0x0004); }
 
 // dirent iteration state (firstfile/nextfile)
 static struct {
@@ -364,6 +391,7 @@ static void tty_out(const std::string& s) {
 // ---------------------------------------------------------------------------------
 
 void bios_init() {
+    card_events_pending[0] = card_events_pending[1] = 0;
     memset(events, 0, sizeof events);
     memset(int_chain, 0, sizeof int_chain);
     custom_exit = 0;
@@ -488,8 +516,8 @@ static void call_a0(CPU* c, uint32_t fn) {
     case 0x51: LOGW("LoadExec(%s) not supported", read_cstr(a0).c_str()); break;
     case 0x70: case 0x71: case 0x72: break;  // _bu_init / _96_init / _96_remove
     case 0xAB:  // _card_info
-        if (cards[a0 >> 4 & 1].present) card_event_ok(true);
-        else deliver_event(0xF4000001, 0x0100);
+        if (cards[a0 >> 4 & 1].present) card_event_ok();
+        else card_event(true, 0x0100);
         v0 = 1;
         break;
     case 0xAC:  // _card_load
@@ -579,7 +607,7 @@ static void call_b0(CPU* c, uint32_t fn) {
             f.pos += chunk;
         }
         v0 = done;
-        if (fn == 0x35 && !bios_flush_cards()) { v0 = 0xffffffff; deliver_event(0xF0000011, 0x8000); }
+        if (fn == 0x35 && !bios_flush_cards()) { v0 = 0xffffffff; card_event(false, 0x8000); }
         else if (f.async) card_event_ok(true);
         break;
     }
@@ -618,9 +646,9 @@ static void call_b0(CPU* c, uint32_t fn) {
         MemCard& mc = cards[(a0 >> 4) & 1];
         uint32_t sec = a1 & 1023;
         uint8_t* p = mc.data.data() + sec * 128;
-        if (fn == 0x4E) { for (int i = 0; i < 128; i++) p[i] = (uint8_t)MEM_LB(a2 + i); mc.dirty = true; if (!bios_flush_cards()) { deliver_event(0xF0000011, 0x8000); v0 = 0; break; } }
+        if (fn == 0x4E) { for (int i = 0; i < 128; i++) p[i] = (uint8_t)MEM_LB(a2 + i); mc.dirty = true; if (!bios_flush_cards()) { card_event(false, 0x8000); v0 = 0; break; } }
         else for (int i = 0; i < 128; i++) MEM_SB(a2 + i, p[i]);
-        deliver_event(0xF0000011, 0x0004);
+        card_event_ok(false);
         v0 = 1;
         break;
     }
@@ -831,6 +859,7 @@ static void bios_exec(CPU* c, uint32_t hdr, uint32_t argc, uint32_t argv) {
 // SCUS-94488) boots the executable named in its SYSTEM.CNF and runs on the interpreter, with the
 // same video, sound, controls, save states and launcher integration.
 bool gt2_boot = false;
+bool pal_disc = false;
 
 std::string disc_boot_name() {
     const auto config = read_disc_file("SYSTEM.CNF");
@@ -854,6 +883,13 @@ std::string disc_boot_name() {
     return "";
 }
 
+int pal_disc_code(const std::string& boot) {
+    if (boot == "SCES_009.84") return 20;
+    if (boot == "SCES_023.80") return 21;
+    if (boot == "SCES_123.80") return 22;
+    return 0;
+}
+
 bool disc_is_recompiled() {
     if (g_overlay_count <= 0) return false;
     std::string name = disc_boot_name(), mine = g_overlays[0].name;
@@ -871,6 +907,35 @@ static uint32_t fnv1a_bytes(const std::vector<uint8_t>& data) {
     uint32_t h = 0x811C9DC5;
     for (uint8_t x : data) h = (h ^ x) * 0x01000193;
     return h;
+}
+
+int identify_disc(const std::string& path) {
+    if (!cd_open(path)) return 1;
+    std::string boot = disc_boot_name();
+    std::transform(boot.begin(), boot.end(), boot.begin(), [](unsigned char c) { return std::toupper(c); });
+    if (const int pal = pal_disc_code(boot)) {
+        const auto executable = read_disc_file(boot.c_str());
+        return executable.size() > 2048 && memcmp(executable.data(), "PS-X EXE", 8) == 0 ? pal : 1;
+    }
+    const int code = boot == "SCUS_941.94" ? 10 : boot == "SCUS_944.55" ? 11 : boot == "SCUS_944.88" ? 12 : 1;
+    if (code == 1) return code;
+    if (code == 10) {
+        for (int i = 0; i < g_overlay_count; ++i) {
+            const OverlayInfo& module = g_overlays[i];
+            if (module.index < 10 && fnv1a_bytes(read_disc_file(module.name)) != module.hash) return 1;
+        }
+        return disc_is_recompiled() ? code : 1;
+    }
+    const int main_index = code == 11 ? 11 : 21;
+    const auto executable = read_disc_file(boot.c_str());
+    const auto overlays = read_disc_file("GT2.OVL");
+    bool main_matches = false, overlay_matches = false;
+    for (int i = 0; i < g_overlay_count; ++i) {
+        const OverlayInfo& module = g_overlays[i];
+        if (module.index == main_index) main_matches = fnv1a_bytes(executable) == module.hash;
+        if (module.index == main_index + 1) overlay_matches = fnv1a_bytes(overlays) == module.hash;
+    }
+    return main_matches && overlay_matches ? code : 1;
 }
 
 static std::vector<uint8_t> gunzip(const uint8_t* p, size_t n) {
@@ -906,7 +971,8 @@ static bool gt2_register_native(const std::string& boot, const std::vector<uint8
     // Work in progress: the recompiled main executable still stops at the first warning screen
     // (the overlays run fine). Until it is fixed, GT2's native code is only used for tests
     // (GT2_NATIVE=1); the game runs on the interpreter.
-    if (!getenv("GT2_NATIVE")) return false;
+    // This patch replaces a MIPS branch in the race overlay. Execute that code from RAM.
+    if (gt2_draw_distance || !getenv("GT2_NATIVE")) return false;
     const OverlayInfo* main = nullptr;
     for (int k = 0; k < g_overlay_count; k++)
         if (g_overlays[k].index >= 10 && g_overlays[k].index % 10 == 1 && boot == g_overlays[k].name) main = &g_overlays[k];
@@ -961,9 +1027,10 @@ static uint32_t boot_load_disc(uint32_t* gp_out, uint32_t* sp_out) {
     memcpy(g_ram + base, exe.data() + 2048, length);
     *gp_out = field(0x14);
     *sp_out = field(0x30) ? field(0x30) + field(0x34) : 0x801FFF00;
-    const bool native = gt2_register_native(name, exe);
+    const bool native = gt2_boot && !pal_disc && gt2_register_native(name, exe);
     if (!native) g_pure_interp = true;
-    LOGI("booting %s: entry %08x, %u bytes (Gran Turismo 2, %s)", name.c_str(), pc, length,
+    LOGI("booting %s: entry %08x, %u bytes (%s, %s)", name.c_str(), pc, length,
+         gt2_boot ? "Gran Turismo 2" : "Gran Turismo",
          native ? "recompiled code" : "interpreter");
     return pc;
 }
@@ -996,7 +1063,7 @@ static uint32_t boot_load_gt1(uint32_t* gp_out) {
 }
 
 static uint32_t boot_load(uint32_t* gp_out, uint32_t* sp_out) {
-    if (gt2_boot) return boot_load_disc(gp_out, sp_out);
+    if (gt2_boot || pal_disc) return boot_load_disc(gp_out, sp_out);
     *sp_out = 0x801FFF00;  // SYSTEM.CNF: STACK = 801fff00
     return boot_load_gt1(gp_out);
 }
@@ -1012,6 +1079,17 @@ void bios_boot(CPU* c) {
     wr32(0xC100 + 0x70, 0x3C1A0000);         // lui k0, 0x0000
     wr32(0xC100 + 0x74, 0x375AC800);         // ori k0, k0, 0xC800
     wr32(0xC400 + 0x5B * 4, 0x0000D000);     // B0[5B] ChangeClearPad
+
+    // PsyQ's firstfile wrapper scans the kernel device table before calling B0:42.
+    // Expose the backup device so the wrapper can reach our Memory Card directory.
+    constexpr uint32_t device_table = 0xDC00;
+    constexpr uint32_t device_size = 0x50;
+    for (uint32_t offset = 0; offset < device_size; offset += 4)
+        wr32(device_table + offset, 0);
+    wr32(device_table, device_table + device_size);
+    wr32(device_table + device_size, 'b' | ('u' << 8));
+    wr32(0x150, device_table);
+    wr32(0x154, device_size);
 
     c->r[28] = gp;
     c->r[29] = sp;

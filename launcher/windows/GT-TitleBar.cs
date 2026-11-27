@@ -169,7 +169,7 @@ sealed partial class Launcher
             this.owner = owner;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             TabStop = false;
-            AccessibleName = "Barra de título";
+            AccessibleName = Translate("Barra de título");
         }
 
         int ButtonWidth { get { return (int)Math.Round(Height * 1.3); } }  // proporção dos botões do Windows

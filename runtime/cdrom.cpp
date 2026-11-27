@@ -80,23 +80,36 @@ static bool chd_open_image(const std::string& path) {
 bool cd_open(const std::string& path) {
     if (has_extension(path, ".chd")) return chd_open_image(path);
     std::string bin = path;
-    if (path.size() > 4 && (path.substr(path.size() - 4) == ".cue" || path.substr(path.size() - 4) == ".CUE")) {
-        FILE* f = fopen(path.c_str(), "r");
+    if (has_extension(path, ".cue")) {
+        const auto cue = std::filesystem::u8path(path);
+#ifdef _WIN32
+        FILE* f = _wfopen(cue.c_str(), L"rb");
+#else
+        FILE* f = fopen(cue.c_str(), "rb");
+#endif
         if (!f) return false;
         char line[1024];
-        bin.clear();
+        std::string name;
         while (fgets(line, sizeof line, f)) {
-            const char* q = strchr(line, '"');
-            if (strncmp(line, "FILE", 4) == 0 && q) {
-                const char* e = strchr(q + 1, '"');
-                std::string name(q + 1, e ? e - q - 1 : 0);
-                size_t slash = path.find_last_of("/\\");
-                bin = (slash == std::string::npos ? "" : path.substr(0, slash + 1)) + name;
-                break;
-            }
+            const char* start = strchr(line, '"');
+            if (strncmp(line, "FILE", 4) != 0 || !start) continue;
+            const char* end = strchr(start + 1, '"');
+            if (end) name.assign(start + 1, end);
+            break;
         }
         fclose(f);
-        if (bin.empty()) return false;
+        // CUEs may name a file in a subdirectory, but never outside the disc folder.
+        std::replace(name.begin(), name.end(), '\\', '/');
+        const auto reference = std::filesystem::u8path(name);
+        if (name.empty() || reference.has_root_path() || name.find(':') != std::string::npos) return false;
+        std::error_code error;
+        const auto base = std::filesystem::canonical(cue.has_parent_path() ? cue.parent_path() : std::filesystem::path("."), error);
+        if (error) return false;
+        const auto target = std::filesystem::canonical(base / reference, error);
+        if (error || !std::filesystem::is_regular_file(target, error) || error) return false;
+        const auto relative = target.lexically_relative(base);
+        if (relative.empty() || relative.has_root_path() || *relative.begin() == "..") return false;
+        bin = target.u8string();
     }
 #ifdef _WIN32
     g_bin = _wfopen(std::filesystem::u8path(bin).c_str(), L"rb");
@@ -146,7 +159,7 @@ static bool read_data(int lba, uint8_t* out2048) {
 
 bool cd_find_file(const char* name, int* lba, int* size) {
     uint8_t pvd[2048];
-    if (!read_data(16, pvd)) return false;
+    if (!read_data(16, pvd) || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) return false;
     uint32_t dir_lba, dir_size;
     memcpy(&dir_lba, pvd + 156 + 2, 4);
     memcpy(&dir_size, pvd + 156 + 10, 4);
@@ -155,11 +168,15 @@ bool cd_find_file(const char* name, int* lba, int* size) {
         size_t slash = path.find_first_of("/\\");
         std::string part = path.substr(0, slash);
         bool found = false;
+        if (dir_size == 0 || dir_size > 1024 * 1024 || dir_lba >= (uint32_t)g_disc_sectors ||
+            (dir_size + 2047) / 2048 > (uint32_t)g_disc_sectors - dir_lba) return false;
         std::vector<uint8_t> dir(((dir_size + 2047) / 2048) * 2048);
-        for (uint32_t i = 0; i * 2048 < dir_size; i++) read_data((int)dir_lba + (int)i, dir.data() + i * 2048);
+        for (uint32_t i = 0; i * 2048 < dir_size; i++)
+            if (!read_data((int)dir_lba + (int)i, dir.data() + i * 2048)) return false;
         for (size_t off = 0; off < dir_size;) {
             uint8_t len = dir[off];
             if (len == 0) { off = (off / 2048 + 1) * 2048; continue; }
+            if (len < 34 || len > dir_size - off || dir[off + 32] > len - 33) return false;
             std::string n((char*)&dir[off + 33], dir[off + 32]);
             size_t semi = n.find(';');
             if (semi != std::string::npos) n = n.substr(0, semi);
@@ -173,6 +190,8 @@ bool cd_find_file(const char* name, int* lba, int* size) {
         }
         if (!found) return false;
         if (slash == std::string::npos) {
+            if (dir_lba >= (uint32_t)g_disc_sectors ||
+                (uint64_t(dir_size) + 2047) / 2048 > (uint32_t)g_disc_sectors - dir_lba) return false;
             *lba = (int)dir_lba;
             *size = (int)dir_size;
             return true;

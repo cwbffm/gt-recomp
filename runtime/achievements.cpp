@@ -10,6 +10,7 @@
 #include <list>
 #include <string>
 #include <cstring>
+#include <cstdlib>
 
 namespace psx {
 void ra_notify(unsigned id);
@@ -103,8 +104,15 @@ void logged(int result,const char*,rc_client_t* c,void*) {
 }
 }
 void ra_init() {
-    const char* user=getenv("GT_RA_USER"), *token=getenv("GT_RA_TOKEN");
-    if(!user || !token) return;
+    const char* env_user = getenv("GT_RA_USER");
+    const char* env_token = getenv("GT_RA_TOKEN");
+    const std::string user = env_user ? env_user : "";
+    const std::string token = env_token ? env_token : "";
+    _putenv_s("GT_RA_USER", "");
+    _putenv_s("GT_RA_TOKEN", "");
+    SetEnvironmentVariableA("GT_RA_USER", nullptr);
+    SetEnvironmentVariableA("GT_RA_TOKEN", nullptr);
+    if(user.empty() || token.empty()) return;
     disc_hash=identify(); LOGI("RetroAchievements: disc %s",disc_hash.c_str());
     // GT1 (the recompiled disc) must match exactly; a GT2 disc is checked by the server
     if(!gt2_boot && disc_hash!="13e08c49ab6e0a39d738913c68a971af") return;
@@ -121,7 +129,7 @@ void ra_init() {
         }
         if(e->type==RC_CLIENT_EVENT_SERVER_ERROR) set_message("RetroAchievements: falha na sincronização");
     });
-    rc_client_begin_login_with_token(client,user,token,logged,nullptr);
+    rc_client_begin_login_with_token(client,user.c_str(),token.c_str(),logged,nullptr);
 }
 static void pump() {
     if(!client) return;
