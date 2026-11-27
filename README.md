@@ -1,5 +1,7 @@
 # Gran Turismo Recompiled
 
+**Português (Brasil)** · [English](README.en.md)
+
 O **GT Recomp** reúne **Gran Turismo** e **Gran Turismo 2**, nos modos Arcade e Simulação, em um único launcher para Windows.
 
 ## Download
@@ -22,4 +24,24 @@ Para Windows 10 e 11. Você pode instalar ou usar o modo portátil. Ao abrir o l
 
 ![Configurações de Memory Card do GT Recomp](docs/images/gt-recomp-memory-card.jpg)
 
-[Guia do launcher](docs/launcher-windows.md) · [Licença](LICENSE)
+## Detalhes técnicos
+
+### Discos compatíveis
+
+| Jogo | EUA (NTSC-U) | Europa (PAL) |
+|---|---|---|
+| Gran Turismo | SCUS-94194 · Rev 1 | SCES-00984 |
+| Gran Turismo 2 — Arcade | SCUS-94455 · v1.1 | SCES-02380 |
+| Gran Turismo 2 — Simulação | SCUS-94488 · v1.2 | SCES-12380 |
+
+O launcher identifica os discos pelo código interno e aceita CHD, BIN, ISO bruto de 2352 bytes e CUE de faixa única. Consulte os [requisitos dos formatos](packaging/windows/README.md#instalador-do-gt-recomp-para-windows).
+
+### Motor e gráficos
+
+- Os três discos usam o mesmo motor de jogo. O GT1 americano combina código recompilado com o interpretador. O GT2 e as edições PAL usam o interpretador por padrão.
+- O desenho pode usar a GPU ou a CPU, com escala interna de até 8×, PGXP para correção geométrica, AMD FSR 1, CAS e filtro CRT.
+- As versões PAL rodam a 50 Hz. A opção experimental de corridas a 60 fps está disponível nas versões americanas compatíveis.
+- O launcher oferece suporte a controles, Memory Cards, estados rápidos e integração com RetroAchievements nos discos americanos compatíveis.
+
+
+[Guia do launcher](docs/launcher-windows.md) · [Estrutura e compilação](docs/estrutura.md) · [Licença](LICENSE)
