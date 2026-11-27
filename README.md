@@ -1,5 +1,11 @@
 # Gran Turismo Static Recomp
 
+## Baixar GT Recomp para Windows
+
+**[Baixar instalador 1.0.0 (.exe)](https://github.com/cwbffm/gt-recomp/releases/download/v1.0.0/GT-Recomp-Setup-1.0.0.exe)** · [Ver releases](https://github.com/cwbffm/gt-recomp/releases)
+
+Requer Windows 10 ou 11. O instalador oferece instalação normal e modo portátil. Use suas próprias imagens de disco compatíveis.
+
 Estrutura do repositório, launcher Windows e compilação local em [docs/estrutura.md](docs/estrutura.md).
 
 **GT Recomp** reúne Gran Turismo e os discos Arcade e Simulação do Gran Turismo 2 em
