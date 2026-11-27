@@ -36,15 +36,6 @@ Response request(std::string data) {
     Handle session{WinHttpOpen(L"GTRecomp/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0)};
     if (!session.h) return reply;
     WinHttpSetTimeouts(session.h, 5000, 7000, 10000, 10000);
-    // Windows 7 only offers TLS 1.0 by default; retroachievements.org requires TLS 1.2.
-    // Newer Windows already allows TLS 1.2+ and keeps its own defaults (TLS 1.3 included).
-    OSVERSIONINFOW os{sizeof os};
-    typedef LONG (WINAPI *RtlGetVersionFn)(OSVERSIONINFOW *);
-    auto rtl = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
-    if (rtl && rtl(&os) == 0 && (os.dwMajorVersion < 6 || (os.dwMajorVersion == 6 && os.dwMinorVersion < 3))) {
-        DWORD protocols = 0x00000200 /*TLS 1.1*/ | 0x00000800 /*TLS 1.2*/;
-        WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols);
-    }
     Handle host{WinHttpConnect(session.h,L"retroachievements.org",INTERNET_DEFAULT_HTTPS_PORT,0)};
     if (!host.h) return reply;
     Handle req{WinHttpOpenRequest(host.h,L"POST",L"/dorequest.php",nullptr,nullptr,nullptr,WINHTTP_FLAG_SECURE)};

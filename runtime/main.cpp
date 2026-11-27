@@ -1619,6 +1619,18 @@ static std::string find_disc(int argc, char** argv) {
 using namespace psx;
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    OSVERSIONINFOEXW version{};
+    version.dwOSVersionInfoSize = sizeof version;
+    using GetWindowsVersion = LONG (WINAPI*)(OSVERSIONINFOEXW*);
+    auto getVersion = reinterpret_cast<GetWindowsVersion>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    if (!getVersion || getVersion(&version) != 0 || version.dwMajorVersion < 10 ||
+        version.dwBuildNumber < 10240 || version.wProductType != VER_NT_WORKSTATION) {
+        if (argc != 3 || strcmp(argv[1], "--identify-disc") != 0)
+            MessageBoxW(nullptr, L"GT Recomp requires Windows 10 or Windows 11.", L"GT Recomp", MB_OK | MB_ICONINFORMATION);
+        return 1;
+    }
+#endif
     if (argc == 3 && !strcmp(argv[1], "--identify-disc")) return identify_disc(argv[2]);
 #ifdef _WIN32
     // GUI build: no console, so keep the log in a file next to the game

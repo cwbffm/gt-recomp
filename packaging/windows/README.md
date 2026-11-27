@@ -2,6 +2,8 @@
 
 O instalador em português inclui o launcher, os quatro motores, os componentes de vídeo, a ferramenta de disco e as licenças.
 
+Requer Windows 10 ou Windows 11. A primeira versão aceita é o Windows 10 1507 (build 10240).
+
 - **Instalação normal · usuário atual** usa `%LOCALAPPDATA%\GT Recomp` por padrão, com atalhos e desinstalador.
 - **Instalação normal · todos os usuários** requer autorização do Windows e usa a pasta de programas do sistema por padrão. As contas locais compartilham os dados e discos dessa instalação.
 - **Portátil** copie para uma pasta de sua escolha. O assistente usa `Documentos\GT Recomp Portable` por padrão e dispensa atalhos e desinstalador. Escolha o escopo de usuário atual caso queira usar o modo portátil sem elevação.

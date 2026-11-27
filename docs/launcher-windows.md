@@ -62,7 +62,7 @@ Todos usam cor de 24 bits (degradês sem faixas), PGXP com perspectiva correta, 
 
 **Resolução com a placa de vídeo:** além de 1×, 2×, 4× e 8×, há **3×** e **6×** (com o processador desenhando, elas viram 2× e 4×). A Automática escolhe a escala mais próxima da altura da tela: 4× em 1080p, 6× em 1440p e 8× em 4K. Se a placa não segurar o jogo em velocidade cheia por 4 segundos (fora o carregamento), o jogo desliga primeiro o SMAA e o brilho e depois baixa a escala (8×, 6×, 4×, 3×, 2×; abaixo de 2× não desce, porque aí quem segura o jogo é o processador). O resultado fica guardado por placa em `data/gt1/perf-gpu.txt`; escolher outra resolução ou outro Desenho do jogo no launcher apaga esse ajuste.
 
-Os dois desenham a mesma imagem: letras HD, contornos suaves (xBR), PGXP, cor de 24 bits, texturas bilineares e menos cintilação ao longe funcionam nos dois. O filtro JINC2 também roda na placa, abaixo de 8× (no 8× os dois usam o bilinear). Se o jogo fechar com erro enquanto a placa desenha, o motor grava em `data/gt1/gpu-failed.txt` qual placa e qual resolução falharam, e o Automático passa a usar o processador nessa placa, nessa resolução ou acima (outra placa, ou uma resolução menor, continuam tentando a placa); escolher de novo o Desenho do jogo no launcher apaga esse aviso. Se faltar memória na placa para a resolução escolhida, o jogo fica na maior que couber. Se o driver da placa reiniciar durante o jogo, o desenho volta na placa sozinho, ou passa para o processador sem fechar o jogo. Os shaders da placa ficam guardados em `data/gt1/shader-cache` e abrem na hora a partir da segunda vez; o `d3dcompiler_47.dll` (já vem no Windows 8.1, 10 e 11; no Windows 7, veja abaixo) só é preciso na primeira.
+Os dois desenham a mesma imagem: letras HD, contornos suaves (xBR), PGXP, cor de 24 bits, texturas bilineares e menos cintilação ao longe funcionam nos dois. O filtro JINC2 também roda na placa, abaixo de 8× (no 8× os dois usam o bilinear). Se o jogo fechar com erro enquanto a placa desenha, o motor grava em `data/gt1/gpu-failed.txt` qual placa e qual resolução falharam, e o Automático passa a usar o processador nessa placa, nessa resolução ou acima (outra placa, ou uma resolução menor, continuam tentando a placa); escolher de novo o Desenho do jogo no launcher apaga esse aviso. Se faltar memória na placa para a resolução escolhida, o jogo fica na maior que couber. Se o driver da placa reiniciar durante o jogo, o desenho volta na placa sozinho, ou passa para o processador sem fechar o jogo. Os shaders da placa ficam guardados em `data/gt1/shader-cache` e abrem na hora a partir da segunda vez; o `d3dcompiler_47.dll` (incluído no Windows 10 e 11) só é preciso na primeira.
 
 Efeitos de imagem, também em **Gráficos**:
 
@@ -91,14 +91,9 @@ Depois de entrar, a lista mostra as conquistas do jogo escolhido, com ícone, t�
 
 ## Versões do Windows
 
-O mesmo `GT Recomp.exe` serve para Windows 7, 8, 8.1, 10 e 11, de 32 ou 64 bits, e para Windows 11 ARM. O launcher escolhe o motor sozinho: o de 64 bits no Windows de 64 bits (inclusive no Windows 11 ARM) e o de 32 bits no Windows de 32 bits e no Windows 10 ARM. No motor de 32 bits, com o processador desenhando, a resolução interna vai até 4× (o 8× usa 4×); com a placa de vídeo desenhando, o 8× funciona. Os estados rápidos ficam em pastas próprias com final `-x86`.
+O requisito mínimo é **Windows 10 versão 1507 (build 10240)**. O launcher aceita as edições de uso pessoal e profissional do Windows 10 e 11. Em Windows de 32 bits usa o motor x86. Em Windows x64 usa o motor x64. Em Windows ARM, usa a emulação x86 no Windows 10 e x64 no Windows 11.
 
-No Windows 7 e 8 é preciso:
-
-- **.NET Framework 4.5 ou mais novo** (recomendado o 4.8) para abrir o launcher;
-- **atualização KB2999226** (vem com as atualizações do Windows ou com o Visual C++ Redistributable 2015-2022) para o jogo abrir. Sem ela, o launcher avisa o que falta;
-- para o RetroAchievements no Windows 7, as atualizações do Windows que liberam o TLS 1.2 (KB3140245); o launcher e o jogo já pedem o TLS 1.2;
-- os efeitos de imagem SMAA, bloom e LUT e o desenho na placa de vídeo precisam do `d3dcompiler_47.dll` (vem com as atualizações do Windows 7; o KB4019990 o instala). Sem ele, o jogo roda normalmente, com o processador desenhando e sem esses efeitos.
+No motor x86, a resolução interna pode chegar a 4× com desenho por CPU e a 8× com desenho por GPU compatível. Os estados rápidos x86 ficam em pastas próprias com final `-x86`.
 
 ## Pastas
 

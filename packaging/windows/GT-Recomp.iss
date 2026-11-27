@@ -17,7 +17,7 @@ PrivilegesRequiredOverridesAllowed=dialog commandline
 Uninstallable=not IsPortable
 UsePreviousAppDir=not IsPortable
 AppMutex=GTRecomp_Launcher_Session
-MinVersion=6.1sp1
+MinVersion=10.0.10240
 OutputDir=output
 OutputBaseFilename=GT-Recomp-Setup-{#PackageVersion}
 Compression=lzma2/fast
@@ -64,6 +64,16 @@ var
   ModePage: TInputOptionWizardPage;
   LastPortable: Boolean;
   NormalDir: String;
+
+function InitializeSetup: Boolean;
+var
+  Version: TWindowsVersion;
+begin
+  GetWindowsVersionEx(Version);
+  Result := Version.ProductType = VER_NT_WORKSTATION;
+  if not Result then
+    SuppressibleMsgBox('O GT Recomp requer Windows 10 ou Windows 11.', mbCriticalError, MB_OK, IDOK);
+end;
 
 function IsPortable: Boolean;
 begin

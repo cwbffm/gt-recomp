@@ -57,6 +57,14 @@ sealed partial class Launcher : Form
     static void Main()
     {
         LoadStartupLanguage();
+        if (WindowsBuild() < 10240 || !String.Equals(
+            Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\ProductOptions", "ProductType", "") as string,
+            "WinNT", StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show(Translate("O GT Recomp requer Windows 10 ou Windows 11."), "GT Recomp",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (sender, e) => {
             LogCrash(e.Exception);
@@ -64,7 +72,7 @@ sealed partial class Launcher : Form
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         };
         AppDomain.CurrentDomain.UnhandledException += (sender, e) => LogCrash(e.ExceptionObject as Exception ?? new Exception(Convert.ToString(e.ExceptionObject)));
-        // Windows 7/8 oferecem só TLS 1.0 por padrão; o RetroAchievements exige TLS 1.2.
+        // RetroAchievements exige TLS 1.2.
         try { System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; }
         catch (NotSupportedException) { }
         ConfigureDpi();  // nitidez em telas com escala (GT-Settings-TV.cs); precisa vir antes da primeira janela
@@ -1622,23 +1630,6 @@ sealed partial class Launcher : Form
     }
     }
 
-    // Windows 7/8 só têm o runtime de C usado pelos motores (ucrtbase.dll) com a atualização KB2999226.
-    // Uma cópia ao lado do motor também vale.
-    static bool HasUniversalCrt(string runtime)
-    {
-        try
-        {
-            if (Environment.OSVersion.Version.Major >= 10) return true;
-            if (File.Exists(Path.Combine(Path.GetDirectoryName(runtime), "ucrtbase.dll"))) return true;
-            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            bool engine32 = runtime.EndsWith("-x86.exe", StringComparison.OrdinalIgnoreCase);
-            string folder = engine32 && Environment.Is64BitOperatingSystem ? "SysWOW64"
-                : !Environment.Is64BitProcess && Environment.Is64BitOperatingSystem ? "Sysnative" : "System32";
-            return File.Exists(Path.Combine(windows, folder, "ucrtbase.dll"));
-        }
-        catch (Exception) { return true; }  // na dúvida, deixa o Windows decidir
-    }
-
     const string PowerSavingChoice = "Economia de bateria (placa integrada)";
     bool PowerSavingSelected { get { return videoAdapter.SelectedIndex > 0 && videoAdapter.Text == PowerSavingChoice; } }
 
@@ -1648,11 +1639,6 @@ sealed partial class Launcher : Form
         bool powerSaving = adapter == PowerSavingChoice;
         if (powerSaving) adapter = null;
         bool standalone = host == IntPtr.Zero;
-        if (!HasUniversalCrt(runtime))
-            throw new IOException("Este Windows não tem o Universal C Runtime, necessário para o jogo. " +
-                "Instale a atualização KB2999226 (ou todas as atualizações do Windows) " +
-                "ou o Visual C++ Redistributable 2015-2022 " + (runtime.EndsWith("-x86.exe", StringComparison.OrdinalIgnoreCase) ? "x86" : "x64") +
-                " e abra o launcher de novo.");
         var game = new ProcessStartInfo(runtime,
             Quote(path) + options + (standalone ? "" : " --launcher-host " + host.ToInt64()));
         Directory.CreateDirectory(workingFolder);
