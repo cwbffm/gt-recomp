@@ -6,7 +6,7 @@
 
 ## Download
 
-**[Download GT Recomp 1.0.0 (.exe)](https://github.com/cwbffm/gt-recomp/releases/download/v1.0.0/GT-Recomp-Setup-1.0.0.exe)** · [All releases](https://github.com/cwbffm/gt-recomp/releases)
+**[Download GT Recomp 1.0.1 (.exe)](https://github.com/cwbffm/gt-recomp/releases/download/v1.0.1/GT-Recomp-Setup-1.0.1.exe)** · [All releases](https://github.com/cwbffm/gt-recomp/releases)
 
 For Windows 10 and 11. Choose a standard installation or portable mode, then select your own [compatible disc image](packaging/windows/README.md).
 

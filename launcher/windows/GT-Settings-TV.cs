@@ -929,13 +929,26 @@ sealed partial class Launcher
         return card;
     }
 
-    static void WriteAtomic(string path, byte[] data)
+    static void WriteAtomic(string path, byte[] data, bool keepBackup = true)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
-        string temp = path + ".tmp";
-        File.WriteAllBytes(temp, data);
-        if (File.Exists(path)) File.Replace(temp, path, path + ".antes-substituir.bak");
-        else File.Move(temp, path);
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(data, 0, data.Length);
+                output.Flush(true);
+            }
+            if (File.Exists(path)) File.Replace(temp, path, keepBackup ? path + ".antes-substituir.bak" : null);
+            else File.Move(temp, path);
+        }
+        finally
+        {
+            try { File.Delete(temp); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     static string Fingerprint(byte[] data)

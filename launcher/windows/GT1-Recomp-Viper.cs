@@ -54,7 +54,7 @@ sealed partial class Launcher : Form
     }
 
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         LoadStartupLanguage();
         if (WindowsBuild() < 10240 || !String.Equals(
@@ -81,9 +81,31 @@ sealed partial class Launcher : Form
         bool first;
         using (var session = new System.Threading.Mutex(true, "GTRecomp_Launcher_Session", out first))
         {
-            if (first) Application.Run(new Launcher());
+            if (first)
+            {
+                Application.Run(new Launcher(ParseLaunchDisc(args)));
+            }
             else MessageBox.Show(Translate("O launcher já está aberto."), "GT Recomp");
         }
+    }
+
+    static int? ParseLaunchDisc(string[] args)
+    {
+        if (args.Length != 2) return null;
+        if (args[0] == "--play-disc")
+        {
+            switch (args[1])
+            {
+                case "gt1": return -1;
+                case "gt2-arcade": return 0;
+                case "gt2-simulation": return 1;
+            }
+        }
+        // Older preview builds use the numerical form.
+        int mode;
+        if (args[0] == "--winui-play" && Int32.TryParse(args[1], out mode) && mode >= -1 && mode <= 1)
+            return mode;
+        return null;
     }
 
     static readonly string Preferences = Path.Combine(LauncherDataFolder, "launcher-options.txt");
@@ -179,7 +201,7 @@ sealed partial class Launcher : Form
     Rectangle dashboardBounds;
     FormWindowState dashboardWindowState;
 
-    Launcher()
+    Launcher(int? previewMode)
     {
         Text = "GT Recomp";
         StartPosition = FormStartPosition.CenterScreen;
@@ -265,6 +287,7 @@ sealed partial class Launcher : Form
         Shown += async delegate {
             ApplyStartupMonitor();
             await Task.WhenAll(RefreshInstalledDiscs(), ListDevices());
+            if (previewMode.HasValue && !IsDisposed) await PrimaryAction(previewMode.Value, discListFresh: true);
         };
 
         preferenceWriteTimer.Tick += delegate { FlushPendingPreferences(); };
@@ -1131,7 +1154,7 @@ sealed partial class Launcher : Form
         try
         {
             Directory.CreateDirectory(LauncherDataFolder);
-            File.WriteAllLines(Preferences, new[] {
+            var lines = new[] {
                 "video_adapter=" + (videoAdapter.SelectedIndex > 0 ? videoAdapter.Text : ""),  // inclui "Economia de bateria"
                 "pgxp_textures=" + (perspectiveTextures.Checked ? "1" : "0"),
                 "true_color=" + (trueColor.Checked ? "1" : "0"),
@@ -1155,7 +1178,8 @@ sealed partial class Launcher : Form
 
                 "scale=" + InternalScales[scale.SelectedIndex], "aspect=" + aspect.SelectedIndex,
                 "pgxp=" + (pgxp.Checked ? "1" : "0"), "output_filter=" + MenuFilterToSaved[outputFilter.SelectedIndex], "integer_scale=" + (integerScaling.Checked ? "1" : "0"), "renderer=" + RendererValue, "movie_filter=" + movieFilter.SelectedIndex, "movie_4_3=" + (movieFourThree.Checked ? "1" : "0"), "crop_edges=" + (cropEdges.Checked ? "1" : "0"), "fullscreen_start=" + (fullscreenAtStartup.Checked ? "1" : "0"), "player_two=" + (enablePlayerTwo.Checked ? "1" : "0"), "startup_monitor=" + monitorChoice.SelectedIndex, "overlay_open=" + (showOverlayAtStartup.Checked ? "1" : "0"), "panel_position=" + Math.Max(0, panelPosition.SelectedIndex), "initial_volume=" + defaultVolume.Value
-            });
+            };
+            WriteAtomic(Preferences, Encoding.UTF8.GetBytes(String.Join(Environment.NewLine, lines) + Environment.NewLine), false);
         }
         catch (IOException) { status.Text = Translate("Não foi possível salvar as configurações nesta pasta."); }
         catch (UnauthorizedAccessException) { status.Text = Translate("Sem permissão para salvar as configurações nesta pasta."); }
@@ -1646,12 +1670,9 @@ sealed partial class Launcher : Form
         game.UseShellExecute = false;
         // O modo nativo experimental só fica disponível ao executar o motor diretamente.
         game.EnvironmentVariables.Remove("GT2_NATIVE");
+        game.EnvironmentVariables.Remove("GT_RA_USER");
+        game.EnvironmentVariables.Remove("GT_RA_TOKEN");
         // jogo e launcher na mesma escala do Windows: a janela embutida não fica deslocada nem ampliada
-        if (runtime == AchievementsRuntime)
-        {
-            game.EnvironmentVariables["GT_RA_USER"] = raUser;
-            game.EnvironmentVariables["GT_RA_TOKEN"] = raToken;
-        }
         if (DpiAware) game.EnvironmentVariables["SDL_WINDOWS_DPI_AWARENESS"] = "system";
         if (vulkan)
         {
@@ -1672,7 +1693,19 @@ sealed partial class Launcher : Form
             "Backend: " + (vulkan ? "Vulkan via DXVK" : "Direct3D 11"),
             "Effective settings: gt.log"
         });
-        using (var process = Process.Start(game))
+        if (runtime == AchievementsRuntime)
+        {
+            game.EnvironmentVariables["GT_RA_USER"] = raUser;
+            game.EnvironmentVariables["GT_RA_TOKEN"] = raToken;
+        }
+        Process startedProcess;
+        try { startedProcess = Process.Start(game); }
+        finally
+        {
+            game.EnvironmentVariables.Remove("GT_RA_USER");
+            game.EnvironmentVariables.Remove("GT_RA_TOKEN");
+        }
+        using (var process = startedProcess)
         {
             if (standalone)
             {

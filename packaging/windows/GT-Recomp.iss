@@ -1,4 +1,4 @@
-﻿#ifndef SourceRoot
+#ifndef SourceRoot
   #error SourceRoot is required
 #endif
 #ifndef PackageVersion
@@ -49,7 +49,7 @@ Source: "{#SourceRoot}\system\video-vulkan\d3d11.dll"; DestDir: "{app}\system\vi
 Source: "{#SourceRoot}\system\video-vulkan\dxgi.dll"; DestDir: "{app}\system\video-vulkan"; Flags: ignoreversion
 Source: "{#SourceRoot}\system\video-vulkan\LICENSE-DXVK.txt"; DestDir: "{app}\system\video-vulkan"; Flags: ignoreversion
 Source: "{#SourceRoot}\system\licenses\LICENSE-*.txt"; DestDir: "{app}\system\licenses"; Flags: ignoreversion
-Source: "{#SourceRoot}\docs\README.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\..\docs\launcher-windows.md"; DestDir: "{app}\docs"; DestName: "README.md"; Flags: ignoreversion
 
 
 [Icons]
