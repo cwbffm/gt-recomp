@@ -68,7 +68,7 @@ sealed partial class Launcher
         int fadeFrom = -1, fadeStart;
         const int FadeMs = 650;
         readonly Timer animation = new Timer { Interval = 33 };
-        int selected, menu, hoverCard = -1, hoverHint = -1;
+        int selected, menu, hoverMenu = -1, hoverCard = -1, hoverHint = -1;
         internal bool IsGt2Selected { get { return selected == 1; } }
         bool started;
         string device = "Teclado e mouse";
@@ -160,6 +160,7 @@ sealed partial class Launcher
                 animation.Start();
             }
             selected = index;
+            if (IsHandleCreated && !gt2Picker) AccessibilityNotifyClients(AccessibleEvents.Selection, 5 + selected);
             Invalidate();
         }
 
@@ -180,6 +181,8 @@ sealed partial class Launcher
             gt2Mode = owner.selectedGt2Disc;
             gt2Picker = true;
             Focus();
+            AccessibilityNotifyClients(AccessibleEvents.Reorder, -1);
+            NotifyHomeFocus();
             Invalidate();
             await owner.RefreshInstalledDiscs();
         }
@@ -187,6 +190,8 @@ sealed partial class Launcher
         void CloseGt2Picker()
         {
             gt2Picker = false;
+            AccessibilityNotifyClients(AccessibleEvents.Reorder, -1);
+            NotifyHomeFocus();
             Invalidate();
         }
 
@@ -194,6 +199,7 @@ sealed partial class Launcher
         {
             if (gt2Mode == mode) return;
             gt2Mode = owner.selectedGt2Disc = mode;
+            NotifyHomeFocus();
             owner.SaveTvPreferences();
             Invalidate();
         }
@@ -221,7 +227,22 @@ sealed partial class Launcher
 
         void MoveMenu(int step)
         {
+            hoverMenu = -1;
             menu = (menu + step + MenuNames.Length) % MenuNames.Length;
+            NotifyHomeFocus();
+            Invalidate();
+        }
+
+        void OpenSettings()
+        {
+            owner.ShowPage(1);
+        }
+
+        internal void RestoreFocus()
+        {
+            hoverMenu = -1;
+            Focus();
+            NotifyHomeFocus();
             Invalidate();
         }
 
@@ -258,6 +279,7 @@ sealed partial class Launcher
         // ---- controle -----------------------------------------------------------------------------
         public void Pad(int pressed)
         {
+            if (hoverMenu >= 0) { hoverMenu = -1; Invalidate(); }
             if (gt2Picker)
             {
                 if ((pressed & PadBack) != 0) CloseGt2Picker();
@@ -282,13 +304,138 @@ sealed partial class Launcher
             if ((pressed & (PadLeft | PadPrevious | PadGamePrevious)) != 0) SelectGame(0);
             if ((pressed & (PadRight | PadNext | PadGameNext)) != 0) SelectGame(1);
             if ((pressed & PadConfirm) != 0) ActivateMenu();
-            if ((pressed & PadBack) != 0) { menu = 0; Invalidate(); }
-            if ((pressed & PadOptions) != 0) owner.ShowPage(1);
+            if ((pressed & PadBack) != 0) { menu = 0; NotifyHomeFocus(); Invalidate(); }
+            if ((pressed & PadOptions) != 0) OpenSettings();
             if ((pressed & PadSettings) != 0) ToggleFavorite();
             if ((pressed & PadStart) != 0) StartGame();
         }
 
         // ---- teclado e mouse ----------------------------------------------------------------------
+        protected override AccessibleObject CreateAccessibilityInstance()
+        {
+            return new HomeAccessibility(this);
+        }
+
+        void NotifyHomeFocus()
+        {
+            if (!IsHandleCreated || !Focused) return;
+            int child = gt2Picker ? gt2Mode : menu;
+            AccessibilityNotifyClients(AccessibleEvents.Focus, child);
+        }
+
+        sealed class HomeAccessibility : Control.ControlAccessibleObject
+        {
+            readonly HubHome home;
+            readonly HomeAction[] actions = new HomeAction[9];
+
+            public HomeAccessibility(HubHome home) : base(home)
+            {
+                this.home = home;
+                for (int i = 0; i < actions.Length; i++) actions[i] = new HomeAction(home, this, i);
+            }
+
+            public override AccessibleRole Role { get { return AccessibleRole.Pane; } }
+            public override int GetChildCount() { return home.gt2Picker ? 2 : 7; }
+            public override AccessibleObject GetChild(int index)
+            {
+                if (index < 0 || index >= GetChildCount()) return null;
+                return actions[home.gt2Picker ? 7 + index : index];
+            }
+
+            public override AccessibleObject GetFocused()
+            {
+                return home.Focused ? GetChild(home.gt2Picker ? home.gt2Mode : home.menu) : null;
+            }
+
+            public override AccessibleObject GetSelected()
+            {
+                return GetChild(home.gt2Picker ? home.gt2Mode : 5 + home.selected);
+            }
+        }
+
+        sealed class HomeAction : AccessibleObject
+        {
+            readonly HubHome home;
+            readonly AccessibleObject parent;
+            readonly int index;
+
+            public HomeAction(HubHome home, AccessibleObject parent, int index)
+            {
+                this.home = home;
+                this.parent = parent;
+                this.index = index;
+            }
+
+            public override AccessibleObject Parent { get { return parent; } }
+            public override string Name
+            {
+                get
+                {
+                    if (index < 5) return Translate(MenuNames[index]);
+                    if (index < 7) return index == 5 ? "Gran Turismo" : "Gran Turismo 2";
+                    return Translate(index == 7 ? "Arcade" : "Simulação");
+                }
+            }
+            public override AccessibleRole Role { get { return AccessibleRole.PushButton; } }
+            public override string DefaultAction { get { return Translate(index < 5 || index >= 7 ? "Ativar" : "Selecionar"); } }
+            public override AccessibleStates State
+            {
+                get
+                {
+                    if (!home.Visible || (index >= 7) != home.gt2Picker) return AccessibleStates.Invisible;
+                    var state = AccessibleStates.Focusable;
+                    if (index == (home.gt2Picker ? 7 + home.gt2Mode : home.menu) && home.Focused)
+                        state |= AccessibleStates.Focused;
+                    if (index >= 5)
+                    {
+                        state |= AccessibleStates.Selectable;
+                        if (index == (home.gt2Picker ? 7 + home.gt2Mode : 5 + home.selected)) state |= AccessibleStates.Selected;
+                    }
+                    return state;
+                }
+            }
+
+            public override Rectangle Bounds
+            {
+                get
+                {
+                    if ((State & AccessibleStates.Invisible) != 0 || !home.IsHandleCreated) return Rectangle.Empty;
+                    RectangleF bounds;
+                    if (index >= 7) bounds = Gt2ModeBounds(index - 7);
+                    else
+                    {
+                        var corners = index < 5 ? home.MenuPlateCorners(index) : Cards[index - 5];
+                        bounds = RectangleF.FromLTRB(corners.Min(p => p.X), corners.Min(p => p.Y),
+                            corners.Max(p => p.X), corners.Max(p => p.Y));
+                    }
+                    var viewport = home.Viewport;
+                    float scale = viewport.Width / VW;
+                    return home.RectangleToScreen(Rectangle.Round(new RectangleF(
+                        (viewport.X + bounds.X * scale) * home.stretchX,
+                        (viewport.Y + bounds.Y * scale) * home.stretchY,
+                        bounds.Width * scale * home.stretchX, bounds.Height * scale * home.stretchY)));
+                }
+            }
+
+            public override void DoDefaultAction()
+            {
+                if ((State & AccessibleStates.Invisible) != 0 || home.IsDisposed) return;
+                if (home.InvokeRequired) { home.BeginInvoke(new Action(DoDefaultAction)); return; }
+                if (index < 5)
+                {
+                    home.menu = index;
+                    home.RestoreFocus();
+                    home.ActivateMenu();
+                }
+                else if (index < 7) home.SelectGame(index - 5);
+                else
+                {
+                    home.PickGt2Mode(index - 7);
+                    home.StartGt2();
+                }
+            }
+        }
+
         protected override bool IsInputKey(Keys keyData)
         {
             Keys key = keyData & Keys.KeyCode;
@@ -298,6 +445,7 @@ sealed partial class Launcher
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
+            if (hoverMenu >= 0) { hoverMenu = -1; Invalidate(); }
             Device("Teclado e mouse");
             if (gt2Picker)
             {
@@ -337,8 +485,8 @@ sealed partial class Launcher
                 case Keys.Left: case Keys.PageUp: case Keys.D1: case Keys.NumPad1: SelectGame(0); break;
                 case Keys.Right: case Keys.PageDown: case Keys.D2: case Keys.NumPad2: SelectGame(1); break;
                 case Keys.Enter: case Keys.Space: ActivateMenu(); break;
-                case Keys.Escape: menu = 0; Invalidate(); break;
-                case Keys.O: owner.ShowPage(1); break;
+                case Keys.Escape: menu = 0; NotifyHomeFocus(); Invalidate(); break;
+                case Keys.O: OpenSettings(); break;
                 case Keys.F: ToggleFavorite(); break;
                 default: base.OnKeyDown(e); return;
             }
@@ -442,7 +590,7 @@ sealed partial class Launcher
             bool importAction = owner.discImportFinished && discImportAction.Contains(Logical(e.Location));
             Cursor = item >= 0 || card >= 0 || hint >= 0 || importAction ? Cursors.Hand : Cursors.Default;
             bool changed = false;
-            if (item >= 0 && item != menu) { menu = item; changed = true; }
+            if (item != hoverMenu) { hoverMenu = item; changed = true; }
             if (card != hoverCard) { hoverCard = card; changed = true; }
             if (hint != hoverHint) { hoverHint = hint; changed = true; }
             if (changed) Invalidate();
@@ -451,8 +599,8 @@ sealed partial class Launcher
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (hoverCard == -1 && hoverHint == -1) return;
-            hoverCard = hoverHint = -1;
+            if (hoverMenu == -1 && hoverCard == -1 && hoverHint == -1) return;
+            hoverMenu = hoverCard = hoverHint = -1;
             Invalidate();
         }
 
@@ -474,11 +622,11 @@ sealed partial class Launcher
             {
                 ImportFooterAction();
             }
-            else if (item >= 0) { discImportFocused = false; menu = item; ActivateMenu(); }
+            else if (item >= 0) { discImportFocused = false; menu = item; NotifyHomeFocus(); ActivateMenu(); }
             else if (card >= 0) SelectGame(card);
             else if (hint == 0) ActivateMenu();
             else if (hint == 1) { menu = 0; Invalidate(); }
-            else if (hint == 2) owner.ShowPage(1);
+            else if (hint == 2) OpenSettings();
             else if (hint == 3) ToggleFavorite();
         }
 
@@ -883,19 +1031,19 @@ sealed partial class Launcher
                 g.FillPath(railCarbon, rail);
                 g.DrawPath(railEdge, rail);
             }
-            // um só tamanho de letra: o maior em que todos os nomes cabem na própria placa (elas estreitam para baixo)
-            float px = 23;
-            for (; px > 14; px -= .5f)
-            {
-                bool fits = true;
-                for (int i = 0; i < MenuNames.Length && fits; i++)
-                    fits = SpacedWidth(g, Translate(MenuNames[i]), "@textsemi", px, 0f) / stretchX <= SlabRight(MenuY[i] + 10) - MenuRightInset - Left - 10;
-                if (fits) break;
-            }
             for (int i = 0; i < MenuNames.Length; i++)
             {
                 float y = MenuY[i], top = y - MenuHalfHeight, bottom = y + MenuHalfHeight;
-                bool on = i == menu;
+                bool on = i == (hoverMenu >= 0 ? hoverMenu : menu);
+                bool retainedFocus = i == menu;
+                string label = Translate(MenuNames[i]);
+                float textLeft = Left;
+                float textRight = SlabRight(y + 12) - MenuRightInset - 9;
+                float px = 23;
+                float width = SpacedWidth(g, label, "@textsemi", px, 0f) / stretchX;
+                if (width > textRight - textLeft) textLeft = Math.Max(98, textRight - width);
+                while (px > 14 && SpacedWidth(g, label, "@textsemi", px, 0f) / stretchX > textRight - textLeft)
+                    px -= .5f;
                 float rightTop = SlabRight(top) - MenuRightInset;
                 var corners = MenuPlateCorners(i);
                 using (var plate = ChamferedPolygon(corners, 6))
@@ -911,7 +1059,7 @@ sealed partial class Launcher
                     if (on)
                     {
                         using (var fill = new LinearGradientBrush(P(MenuLeft, y), P(rightTop, y),
-                            Mix(Color.FromArgb(20, 23, 30), Accent, .38f), Color.FromArgb(14, 16, 22)))
+                            Mix(Color.FromArgb(20, 23, 30), Accent, .43f), Mix(Color.FromArgb(14, 16, 22), Accent, .27f)))
                             g.FillPath(fill, plate);
                     }
                     else
@@ -935,7 +1083,7 @@ sealed partial class Launcher
                             g.FillRectangle(core, R(MenuLeft, top + 8, 2.2f, bottom - top - 16));
                     g.Restore(stateClip);
 
-                    Color rim = on ? Mix(Accent, Color.White, .25f) : Color.FromArgb(84, 92, 106);
+                    Color rim = on ? Mix(Accent, Color.White, .25f) : retainedFocus ? Mix(Accent, Color.FromArgb(84, 92, 106), .45f) : Color.FromArgb(84, 92, 106);
                     using (var edge = new Pen(rim, Math.Max(1, (on ? 1.85f : 1.15f) * k)) { LineJoin = LineJoin.Miter })
                         g.DrawPath(edge, plate);
                 }
@@ -944,8 +1092,8 @@ sealed partial class Launcher
                 var state = Unstretched(g, Icon, y);
                 PaintIcon(g, i, Icon, y, on ? Mix(Color.White, Accent, .12f) : ink, .74f);
                 g.Restore(state);
-                state = Unstretched(g, Left, y);
-                SpacedText(g, Translate(MenuNames[i]), "@textsemi", px, Left, y, ink, 0f);
+                state = Unstretched(g, textLeft, y);
+                SpacedText(g, label, "@textsemi", px, textLeft, y, ink, 0f);
                 g.Restore(state);
             }
         }
@@ -1120,7 +1268,7 @@ sealed partial class Launcher
                     if (i != selected)
                     {
                         using (var dim = new SolidBrush(Color.FromArgb(hoverCard == i ? 45 : 105, 2, 4, 9))) g.FillPath(dim, path);
-                        using (var pen = new Pen(Color.FromArgb(hoverCard == i ? 230 : 140, color), Math.Max(1.5f, 2 * k))) g.DrawPath(pen, path);
+                        using (var pen = new Pen(Color.FromArgb(hoverCard == i ? 170 : 95, 145, 155, 171), Math.Max(1.5f, 2 * k))) g.DrawPath(pen, path);
                     }
                     else
                     {

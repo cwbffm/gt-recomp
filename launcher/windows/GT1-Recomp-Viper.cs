@@ -334,7 +334,7 @@ sealed partial class Launcher : Form
         pages[0].BringToFront();
         tv.Visible = false;
         UpdateInstallControls();
-        pictureHome.Focus();
+        pictureHome.RestoreFocus();
     }
 
     void UpdateInstallControls()
