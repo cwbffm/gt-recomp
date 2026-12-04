@@ -18,17 +18,19 @@ Abra **Sobre → Idioma do launcher** para trocar o idioma da interface. O idiom
 
 ## Capturas do launcher
 
+[Ver capturas nos sete idiomas](docs/launcher-screenshots.md)
+
 ### Tela inicial
 
-![Tela inicial do GT Recomp](docs/images/gt-recomp-inicio.jpg)
+![Tela inicial do GT Recomp](docs/images/localized/pt-BR/home.jpg)
 
 ### Gráficos
 
-![Configurações gráficas do GT Recomp](docs/images/gt-recomp-graficos.jpg)
+![Configurações gráficas do GT Recomp](docs/images/localized/pt-BR/graphics.jpg)
 
 ### Memory Card
 
-![Configurações de Memory Card do GT Recomp](docs/images/gt-recomp-memory-card.jpg)
+![Configurações de Memory Card do GT Recomp](docs/images/localized/pt-BR/memory-card.jpg)
 
 ## Detalhes técnicos
 

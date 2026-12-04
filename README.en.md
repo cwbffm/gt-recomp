@@ -18,19 +18,19 @@ Open **About → Launcher language** to change the interface language. The in-ga
 
 ## Launcher screenshots
 
-The screenshots show the Brazilian Portuguese interface.
+[View screenshots in all seven languages](docs/launcher-screenshots.md)
 
 ### Home screen
 
-![GT Recomp home screen](docs/images/gt-recomp-inicio.jpg)
+![GT Recomp home screen](docs/images/localized/en-US/home.jpg)
 
 ### Graphics
 
-![GT Recomp graphics settings](docs/images/gt-recomp-graficos.jpg)
+![GT Recomp graphics settings](docs/images/localized/en-US/graphics.jpg)
 
 ### Memory Card
 
-![GT Recomp Memory Card settings](docs/images/gt-recomp-memory-card.jpg)
+![GT Recomp Memory Card settings](docs/images/localized/en-US/memory-card.jpg)
 
 ## Technical details
 
