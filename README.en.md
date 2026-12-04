@@ -1,6 +1,6 @@
 # Gran Turismo Recompiled
 
-[Português (Brasil)](README.md) · **English**
+[Português (Brasil)](README.md) · **English (US)** · [English (UK)](README.en-GB.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Italiano](README.it.md)
 
 **GT Recomp** brings **Gran Turismo** and **Gran Turismo 2** (Arcade and Simulation) together in a single Windows launcher.
 
