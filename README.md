@@ -10,6 +10,12 @@ O **GT Recomp** reúne **Gran Turismo** e **Gran Turismo 2**, nos modos Arcade e
 
 Para Windows 10 e 11. Você pode instalar ou usar o modo portátil. Ao abrir o launcher, selecione sua própria [imagem de disco compatível](packaging/windows/README.md).
 
+## Idiomas do launcher
+
+**Português (Brasil)** · **English (US)** · **English (UK)** · **Español** · **Deutsch** · **Français** · **Italiano**
+
+Abra **Sobre → Idioma do launcher** para trocar o idioma da interface. O idioma dentro do jogo depende do disco usado.
+
 ## Capturas do launcher
 
 ### Tela inicial

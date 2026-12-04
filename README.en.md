@@ -10,6 +10,12 @@
 
 For Windows 10 and 11. Choose a standard installation or portable mode, then select your own [compatible disc image](packaging/windows/README.md).
 
+## Launcher languages
+
+**Português (Brasil)** · **English (US)** · **English (UK)** · **Español** · **Deutsch** · **Français** · **Italiano**
+
+Open **About → Launcher language** to change the interface language. The in-game language depends on the disc you use.
+
 ## Launcher screenshots
 
 The screenshots show the Brazilian Portuguese interface.
